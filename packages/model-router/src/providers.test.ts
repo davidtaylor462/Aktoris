@@ -89,3 +89,75 @@ describe("router", () => {
     expect(() => r.get("nope")).toThrow(/unknown provider/);
   });
 });
+
+describe("tool calling", () => {
+  const tools = [{ name: "fs.read", description: "read", inputSchema: { type: "object" }, riskTier: "low" as const }];
+  const convo: ModelRequest = {
+    model: "m",
+    tools,
+    messages: [
+      { role: "system", content: "sys" },
+      { role: "user", content: "go" },
+      { role: "assistant", content: "", toolCalls: [{ id: "c1", name: "fs.read", args: { p: "/a" } }] },
+      { role: "tool", toolCallId: "c1", content: "file body" },
+    ],
+  };
+
+  it("anthropic: sends tools, tool_use and tool_result; parses tool_use", async () => {
+    const seen: { url?: string; init?: RequestInit } = {};
+    const p = createAnthropicProvider({
+      apiKey: "k",
+      fetch: fakeFetch(
+        200,
+        {
+          content: [
+            { type: "text", text: "calling" },
+            { type: "tool_use", id: "c2", name: "fs__read", input: { p: "/b" } },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+        seen,
+      ),
+    });
+    const out = await p.complete(convo);
+    const body = JSON.parse(String(seen.init?.body));
+    expect(body.tools).toEqual([{ name: "fs__read", description: "read", input_schema: { type: "object" } }]);
+    expect(body.messages[1].content).toEqual([{ type: "tool_use", id: "c1", name: "fs__read", input: { p: "/a" } }]);
+    expect(body.messages[2]).toEqual({ role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "file body" }] });
+    expect(out.toolCalls).toEqual([{ id: "c2", name: "fs.read", args: { p: "/b" } }]);
+    expect(out.text).toBe("calling");
+  });
+
+  it("openai-compat: sends tools, tool_calls and tool role; parses tool_calls", async () => {
+    const seen: { url?: string; init?: RequestInit } = {};
+    const p = createOpenAICompatProvider({
+      baseUrl: "http://x/v1",
+      fetch: fakeFetch(
+        200,
+        {
+          choices: [{ message: { content: null, tool_calls: [{ id: "c2", type: "function", function: { name: "fs__read", arguments: '{"p":"/b"}' } }] } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 },
+        },
+        seen,
+      ),
+    });
+    const out = await p.complete(convo);
+    const body = JSON.parse(String(seen.init?.body));
+    expect(body.tools[0]).toEqual({ type: "function", function: { name: "fs__read", description: "read", parameters: { type: "object" } } });
+    expect(body.messages[2].tool_calls[0]).toEqual({ id: "c1", type: "function", function: { name: "fs__read", arguments: '{"p":"/a"}' } });
+    expect(body.messages[3]).toEqual({ role: "tool", tool_call_id: "c1", content: "file body" });
+    expect(out.toolCalls).toEqual([{ id: "c2", name: "fs.read", args: { p: "/b" } }]);
+    expect(out.text).toBe("");
+  });
+
+  it("openai-compat: malformed tool arguments is a ProviderError", async () => {
+    const p = createOpenAICompatProvider({
+      baseUrl: "http://x/v1",
+      fetch: fakeFetch(200, {
+        choices: [{ message: { content: null, tool_calls: [{ id: "c", type: "function", function: { name: "a", arguments: "{oops" } }] } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      }),
+    });
+    await expect(p.complete(convo)).rejects.toBeInstanceOf(ProviderError);
+  });
+});

@@ -1,4 +1,4 @@
-import type { AgentSpec, Run, RunStatus, RunStep, StepStatus, StepType } from "@aktoris/core";
+import type { AgentSpec, Approval, ApprovalStatus, PolicyRule, Run, RunStatus, RunStep, StepStatus, StepType } from "@aktoris/core";
 
 export interface CreateRunInput {
   agentId: string;
@@ -27,6 +27,14 @@ export type StepPatch = Partial<{
   costUsd: number;
 }>;
 
+export interface CreateApprovalInput {
+  runId: string;
+  stepId: string;
+  toolName: string;
+  args: unknown;
+  reason: string | null;
+}
+
 /** Storage contract. SQLite today; a PostgreSQL implementation can satisfy the same interface. */
 export interface Db {
   saveAgent(spec: AgentSpec): Promise<string>;
@@ -40,5 +48,13 @@ export interface Db {
   updateStep(id: string, patch: StepPatch): Promise<RunStep>;
   listSteps(runId: string): Promise<RunStep[]>;
   getStepByKey(runId: string, idempotencyKey: string): Promise<RunStep | null>;
+  putPolicy(id: string, rules: PolicyRule[]): Promise<void>;
+  getPolicy(id: string): Promise<PolicyRule[] | null>;
+  createApproval(input: CreateApprovalInput): Promise<Approval>;
+  getApproval(id: string): Promise<Approval | null>;
+  getApprovalByStep(stepId: string): Promise<Approval | null>;
+  listApprovals(status?: ApprovalStatus): Promise<Approval[]>;
+  /** Moves a pending approval to a final status. Rejects if it was already decided. */
+  decideApproval(id: string, status: Exclude<ApprovalStatus, "pending">, decidedBy: string): Promise<Approval>;
   close(): void;
 }

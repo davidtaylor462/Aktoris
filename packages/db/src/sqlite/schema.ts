@@ -62,6 +62,7 @@ export const approvals = sqliteTable("approvals", {
   status: text("status", { enum: ["pending", "approved", "rejected", "expired"] }).notNull().default("pending"),
   decidedBy: text("decided_by"),
   decidedAt: text("decided_at"),
+  createdAt: text("created_at").notNull().default(""),
 });
 
 export const auditEvents = sqliteTable("audit_events", {

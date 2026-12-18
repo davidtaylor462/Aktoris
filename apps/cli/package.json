@@ -21,6 +21,7 @@
     "tsx": "^4.19.0"
   },
   "devDependencies": {
-    "@aktoris/model-router": "workspace:*"
+    "@aktoris/model-router": "workspace:*",
+    "@aktoris/mcp-proxy": "workspace:*"
   }
 }

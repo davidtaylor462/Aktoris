@@ -16,6 +16,10 @@
     "@aktoris/core": "workspace:*",
     "@aktoris/db": "workspace:*",
     "@aktoris/model-router": "workspace:*",
-    "fastify": "^5.0.0", "zod": "^3.23.0"
+    "fastify": "^5.0.0",
+    "zod": "^3.23.0",
+    "@aktoris/policy": "workspace:*",
+    "@aktoris/mcp-proxy": "workspace:*",
+    "yaml": "^2.5.0"
   }
 }

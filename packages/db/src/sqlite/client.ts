@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { AgentSpec, type Run, type RunStatus, type RunStep, type StepStatus, type StepType } from "@aktoris/core";
-import type { AppendStepInput, CreateRunInput, Db, RunPatch, StepPatch } from "../adapter";
+import { AgentSpec, PolicyRule, type Approval, type ApprovalStatus, type Run, type RunStatus, type RunStep, type StepStatus, type StepType } from "@aktoris/core";
+import type { AppendStepInput, CreateApprovalInput, CreateRunInput, Db, RunPatch, StepPatch } from "../adapter";
 import { migrate } from "../migrate";
-import { agents, runs, runSteps } from "./schema";
+import { agents, approvals, policies, runs, runSteps } from "./schema";
 
 const json = (v: unknown): string => JSON.stringify(v ?? null);
 
@@ -43,6 +43,21 @@ function toStep(s: typeof runSteps.$inferSelect): RunStep {
   };
 }
 
+function toApproval(a: typeof approvals.$inferSelect): Approval {
+  return {
+    id: a.id,
+    runId: a.runId,
+    stepId: a.stepId,
+    toolName: a.toolName,
+    args: JSON.parse(a.argsJson),
+    reason: a.reason,
+    status: a.status,
+    decidedBy: a.decidedBy,
+    decidedAt: a.decidedAt,
+    createdAt: a.createdAt,
+  };
+}
+
 export function createSqliteDb(path: string): Db {
   const sqlite = new Database(path);
   sqlite.pragma("journal_mode = WAL");
@@ -53,6 +68,10 @@ export function createSqliteDb(path: string): Db {
   const getRun = async (id: string): Promise<Run | null> => {
     const row = d.select().from(runs).where(eq(runs.id, id)).get();
     return row ? toRun(row) : null;
+  };
+  const getApproval = async (id: string): Promise<Approval | null> => {
+    const row = d.select().from(approvals).where(eq(approvals.id, id)).get();
+    return row ? toApproval(row) : null;
   };
   const getStep = (id: string): RunStep => {
     const row = d.select().from(runSteps).where(eq(runSteps.id, id)).get();
@@ -133,6 +152,52 @@ export function createSqliteDb(path: string): Db {
         .where(and(eq(runSteps.runId, runId), eq(runSteps.idempotencyKey, key)))
         .get();
       return row ? toStep(row) : null;
+    },
+    async putPolicy(id, rules) {
+      const rulesJson = json(rules);
+      d.insert(policies).values({ id, name: id, rulesJson }).onConflictDoUpdate({ target: policies.id, set: { rulesJson } }).run();
+    },
+    async getPolicy(id) {
+      const row = d.select().from(policies).where(eq(policies.id, id)).get();
+      return row ? PolicyRule.array().parse(JSON.parse(row.rulesJson)) : null;
+    },
+    async createApproval(input: CreateApprovalInput) {
+      const id = randomUUID();
+      d.insert(approvals)
+        .values({
+          id,
+          runId: input.runId,
+          stepId: input.stepId,
+          toolName: input.toolName,
+          argsJson: json(input.args),
+          reason: input.reason,
+          createdAt: new Date().toISOString(),
+        })
+        .run();
+      return getApproval(id) as Promise<Approval>;
+    },
+    getApproval,
+    async getApprovalByStep(stepId) {
+      const row = d.select().from(approvals).where(eq(approvals.stepId, stepId)).get();
+      return row ? toApproval(row) : null;
+    },
+    async listApprovals(status?: ApprovalStatus) {
+      const q = d.select().from(approvals);
+      const rows = status ? q.where(eq(approvals.status, status)).all() : q.all();
+      return rows.map(toApproval).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    },
+    async decideApproval(id, status, decidedBy) {
+      // Conditional UPDATE makes the decision atomic: only one caller can move pending -> final.
+      const res = d
+        .update(approvals)
+        .set({ status, decidedBy, decidedAt: new Date().toISOString() })
+        .where(and(eq(approvals.id, id), eq(approvals.status, "pending")))
+        .run();
+      if (res.changes === 0) {
+        if (!(await getApproval(id))) throw new Error(`approval not found: ${id}`);
+        throw new Error(`approval already decided: ${id}`);
+      }
+      return (await getApproval(id)) as Approval;
     },
     close() {
       sqlite.close();

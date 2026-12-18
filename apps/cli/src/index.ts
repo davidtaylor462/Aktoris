@@ -1,11 +1,15 @@
 import { parseArgs } from "node:util";
 import { loadConfig, routerFromEnv, startServer } from "@aktoris/server";
+import { approvalsCommand, decideCommand } from "./approvals";
 import { runCommand } from "./run";
 
 const USAGE = `usage:
   aktoris run <agent.yaml|agent.json> --input "<text>" [--server URL]
   aktoris run --resume <runId> [--server URL]
-  aktoris dev [--port N] [--db PATH]
+  aktoris approvals [--all] [--server URL]
+  aktoris approve <approvalId> [--by NAME] [--server URL]
+  aktoris reject <approvalId> [--by NAME] [--server URL]
+  aktoris dev [--port N] [--db PATH] [--mcp-config FILE]
 `;
 
 const io = { out: (s: string) => process.stdout.write(s), err: (s: string) => process.stderr.write(s) };
@@ -21,6 +25,9 @@ export async function main(argv: string[]): Promise<number> {
       resume: { type: "string" },
       port: { type: "string" },
       db: { type: "string" },
+      by: { type: "string" },
+      all: { type: "boolean", default: false },
+      "mcp-config": { type: "string" },
     },
   });
 
@@ -33,12 +40,23 @@ export async function main(argv: string[]): Promise<number> {
       io,
     });
   }
+  if (cmd === "approvals") return approvalsCommand({ server: values.server as string, all: values.all, io });
+  if (cmd === "approve" || cmd === "reject") {
+    const id = positionals[0];
+    if (!id) {
+      io.err(USAGE);
+      return 1;
+    }
+    return decideCommand({ server: values.server as string, id, decision: cmd, by: values.by ?? process.env.USER ?? "cli", io });
+  }
   if (cmd === "dev") {
     const cfg = loadConfig();
     const s = await startServer({
       dbPath: values.db ?? cfg.dbPath,
       port: values.port ? Number(values.port) : cfg.port,
       router: routerFromEnv(),
+      mcpConfigPath: values["mcp-config"] ?? cfg.mcpConfigPath,
+      approvalTtlMs: cfg.approvalTtlMs,
     });
     io.out(`aktoris dev server listening on ${s.url}\n`);
     return new Promise<number>(() => {}); // run until killed

@@ -44,12 +44,12 @@ it("a run killed mid-execution resumes from its checkpoint without re-calling co
   dirs.push(dir);
   const path = join(dir, "aktoris.db");
 
-  // Process 1: three-turn run, killed when it tries to start step 2.
+  // Process 1: three-turn run (llm, tool, llm, tool, llm), killed when it tries to start step 4.
   const db1 = createSqliteDb(path);
   const agentId = await db1.saveAgent(spec);
   const run = await db1.createRun({ agentId, input: "go" });
   const p1 = new MockModelProvider([resp("one", true), resp("two", true), resp("three", false)]);
-  await expect(new RunExecutor({ db: dieAtStep(db1, 2), provider: p1 }).execute(run.id)).rejects.toThrow("PROCESS_KILLED");
+  await expect(new RunExecutor({ db: dieAtStep(db1, 4), provider: p1 }).execute(run.id)).rejects.toThrow("PROCESS_KILLED");
   expect(p1.calls).toHaveLength(2);
   db1.close();
 
@@ -62,7 +62,13 @@ it("a run killed mid-execution resumes from its checkpoint without re-calling co
   expect(out.status).toBe("completed");
   expect(out.output).toEqual({ text: "three" });
   const steps = await db2.listSteps(run.id);
-  expect(steps.map((s) => [s.seq, s.status])).toEqual([[0, "completed"], [1, "completed"], [2, "completed"]]);
+  expect(steps.map((s) => [s.seq, s.type, s.status])).toEqual([
+    [0, "llm_call", "completed"],
+    [1, "tool_call", "completed"],
+    [2, "llm_call", "completed"],
+    [3, "tool_call", "completed"],
+    [4, "llm_call", "completed"],
+  ]);
   expect(out.tokensIn).toBe(30);
   db2.close();
 });

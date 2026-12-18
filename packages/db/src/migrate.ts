@@ -28,11 +28,16 @@ export function migrate(sqlite: Database.Database): void {
     CREATE TABLE IF NOT EXISTS approvals (
       id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_id TEXT NOT NULL, tool_name TEXT NOT NULL,
       args_json TEXT NOT NULL, reason TEXT, status TEXT NOT NULL DEFAULT 'pending',
-      decided_by TEXT, decided_at TEXT
+      decided_by TEXT, decided_at TEXT, created_at TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS audit_events (
       id TEXT PRIMARY KEY, run_id TEXT, actor TEXT NOT NULL, event_type TEXT NOT NULL,
       payload_json TEXT NOT NULL, prev_hash TEXT, hash TEXT NOT NULL, timestamp TEXT NOT NULL
     );
   `);
+  // Databases created by Milestone 1 lack approvals.created_at.
+  const cols = sqlite.prepare("PRAGMA table_info(approvals)").all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === "created_at")) {
+    sqlite.exec("ALTER TABLE approvals ADD COLUMN created_at TEXT NOT NULL DEFAULT ''");
+  }
 }

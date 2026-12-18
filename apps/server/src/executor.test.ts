@@ -60,13 +60,16 @@ describe("RunExecutor", () => {
     expect(out.status).toBe("completed");
     expect(out.tokensIn).toBe(30);
     expect(provider.calls[2]!.messages.length).toBeGreaterThan(provider.calls[0]!.messages.length);
-    expect(await db.listSteps(run.id)).toHaveLength(3);
+    // 3 llm_call steps interleaved with 2 (policy-denied: tool not allowed) tool_call steps
+    const steps = await db.listSteps(run.id);
+    expect(steps.map((s) => s.type)).toEqual(["llm_call", "tool_call", "llm_call", "tool_call", "llm_call"]);
+    expect(steps[1]?.output).toMatchObject({ decision: { action: "deny" } });
   });
 
   it("resumes after a crash between steps without re-calling completed steps", async () => {
     const { db, run } = await setup();
     const p1 = new MockModelProvider([more("a"), more("b"), final("c")]);
-    const crashing = crashingDb(db, (op, arg) => op === "appendStep" && (arg as { seq: number }).seq === 2);
+    const crashing = crashingDb(db, (op, arg) => op === "appendStep" && (arg as { seq: number }).seq === 4);
     await expect(new RunExecutor({ db: crashing, provider: p1 }).execute(run.id)).rejects.toThrow("SIMULATED_CRASH");
     expect(p1.calls).toHaveLength(2);
     expect((await db.getRun(run.id))?.status).toBe("running");
@@ -75,7 +78,7 @@ describe("RunExecutor", () => {
     const out = await new RunExecutor({ db, provider: p2 }).execute(run.id);
     expect(p2.calls).toHaveLength(1);
     expect(out.status).toBe("completed");
-    expect(await db.listSteps(run.id)).toHaveLength(3);
+    expect(await db.listSteps(run.id)).toHaveLength(5);
     expect(out.tokensIn).toBe(30);
   });
 
@@ -84,18 +87,18 @@ describe("RunExecutor", () => {
     const p1 = new MockModelProvider([more("a"), final("b")]);
     const crashing = crashingDb(
       db,
-      (op, arg) => op === "updateStep" && (arg as string).length > 0 && crashFlag.hit++ === 1,
+      (op, arg) => op === "updateStep" && typeof arg === "string" && crashFlag.hit++ === 2,
     );
     const crashFlag = { hit: 0 };
     await expect(new RunExecutor({ db: crashing, provider: p1 }).execute(run.id)).rejects.toThrow("SIMULATED_CRASH");
     const steps = await db.listSteps(run.id);
-    expect(steps.map((s) => s.status)).toEqual(["completed", "running"]);
+    expect(steps.map((s) => s.status)).toEqual(["completed", "completed", "running"]);
 
     const p2 = new MockModelProvider([final("b")]);
     const out = await new RunExecutor({ db, provider: p2 }).execute(run.id);
     expect(p2.calls).toHaveLength(1);
     expect(out.status).toBe("completed");
-    expect(await db.listSteps(run.id)).toHaveLength(2);
+    expect(await db.listSteps(run.id)).toHaveLength(3);
   });
 
   it("returns a completed run without any model call", async () => {

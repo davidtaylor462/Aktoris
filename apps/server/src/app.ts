@@ -1,11 +1,13 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
-import { AgentSpec, type Run, type RunEvent } from "@aktoris/core";
+import { AgentSpec, ApprovalStatus, PolicyRule, type Run, type RunEvent } from "@aktoris/core";
 import type { Db } from "@aktoris/db";
 import type { RunExecutor } from "./executor";
 
 const CreateRunBody = z.object({ agent: AgentSpec, input: z.string() });
-const TERMINAL = new Set(["completed", "failed", "cancelled"]);
+const PutPolicyBody = z.object({ rules: z.array(PolicyRule) });
+const DecideBody = z.object({ decidedBy: z.string().min(1).default("api") }).default({});
+const TERMINAL = new Set(["completed", "failed", "cancelled", "budget_exceeded"]);
 
 export interface AppDeps {
   db: Db;
@@ -23,6 +25,34 @@ export function buildApp({ db, executor }: AppDeps): FastifyInstance {
     executor.execute(run.id).catch((err) => app.log.error({ err, runId: run.id }, "run execution crashed"));
     return reply.code(202).send({ id: run.id });
   });
+
+  app.put<{ Params: { id: string } }>("/v1/policies/:id", async (req, reply) => {
+    const parsed = PutPolicyBody.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_body", issues: parsed.error.issues });
+    await db.putPolicy(req.params.id, parsed.data.rules);
+    return reply.code(204).send();
+  });
+
+  app.get<{ Querystring: { status?: string } }>("/v1/approvals", async (req, reply) => {
+    const status = req.query.status === undefined ? undefined : ApprovalStatus.safeParse(req.query.status);
+    if (status && !status.success) return reply.code(400).send({ error: "invalid_status" });
+    return db.listApprovals(status?.data);
+  });
+
+  for (const [verb, decision] of [["approve", "approved"], ["reject", "rejected"]] as const) {
+    app.post<{ Params: { id: string } }>(`/v1/approvals/:id/${verb}`, async (req, reply) => {
+      const body = DecideBody.safeParse(req.body ?? {});
+      if (!body.success) return reply.code(400).send({ error: "invalid_body", issues: body.error.issues });
+      try {
+        return await executor.resolveApproval(req.params.id, decision, body.data.decidedBy);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (/not found/.test(message)) return reply.code(404).send({ error: "not_found" });
+        if (/already decided/.test(message)) return reply.code(409).send({ error: "already_decided" });
+        throw err;
+      }
+    });
+  }
 
   app.get<{ Params: { id: string } }>("/v1/runs/:id", async (req, reply) => {
     const run = await db.getRun(req.params.id);
@@ -62,6 +92,9 @@ export function buildApp({ db, executor }: AppDeps): FastifyInstance {
       send({ type: "step_completed", runId: id, step });
     }
     const run = (await db.getRun(id)) as Run;
+    for (const approval of await db.listApprovals("pending")) {
+      if (approval.runId === id) send({ type: "approval_requested", runId: id, approval });
+    }
     replaying = false;
     if (TERMINAL.has(run.status)) {
       send({ type: run.status === "completed" ? "run_completed" : "run_failed", runId: id, run });

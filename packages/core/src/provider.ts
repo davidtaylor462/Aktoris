@@ -1,17 +1,5 @@
 import { z } from "zod";
-
-export const ChatMessage = z.object({
-  role: z.enum(["system", "user", "assistant"]),
-  content: z.string(),
-});
-export type ChatMessage = z.infer<typeof ChatMessage>;
-
-export const ModelRequest = z.object({
-  model: z.string(),
-  messages: z.array(ChatMessage),
-  maxTokens: z.number().int().positive().optional(),
-});
-export type ModelRequest = z.infer<typeof ModelRequest>;
+import { ToolDef } from "./tools";
 
 export const ToolCall = z.object({
   id: z.string(),
@@ -19,6 +7,24 @@ export const ToolCall = z.object({
   args: z.record(z.unknown()),
 });
 export type ToolCall = z.infer<typeof ToolCall>;
+
+export const ChatMessage = z.object({
+  role: z.enum(["system", "user", "assistant", "tool"]),
+  content: z.string(),
+  /** assistant messages: tool calls the model made */
+  toolCalls: z.array(ToolCall).optional(),
+  /** tool messages: which call this answers */
+  toolCallId: z.string().optional(),
+});
+export type ChatMessage = z.infer<typeof ChatMessage>;
+
+export const ModelRequest = z.object({
+  model: z.string(),
+  messages: z.array(ChatMessage),
+  maxTokens: z.number().int().positive().optional(),
+  tools: z.array(ToolDef).optional(),
+});
+export type ModelRequest = z.infer<typeof ModelRequest>;
 
 export const ModelResponse = z.object({
   text: z.string(),

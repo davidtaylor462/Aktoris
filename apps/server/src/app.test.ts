@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentSpec, ModelResponse } from "@aktoris/core";
 import { createSqliteDb } from "@aktoris/db";
+import { StaticToolProvider, ToolProxy } from "@aktoris/mcp-proxy";
 import { MockModelProvider } from "@aktoris/model-router";
 import { RunExecutor } from "./executor";
 import { buildApp } from "./app";
@@ -92,5 +93,82 @@ describe("startup recovery", () => {
     expect(resumed).toBe(1);
     await waitFor(async () => ((await db.getRun(run.id))?.status === "completed" ? true : undefined));
     expect(provider.calls).toHaveLength(1);
+  });
+});
+
+describe("policy + approval endpoints", () => {
+  const writeCall: ModelResponse = {
+    text: "",
+    toolCalls: [{ id: "c1", name: "fs.write", args: { p: "/x" } }],
+    usage: { tokensIn: 1, tokensOut: 1 },
+    costUsd: 0,
+  };
+  function governed() {
+    const db = createSqliteDb(":memory:");
+    const proxy = new ToolProxy({
+      fs: new StaticToolProvider([
+        { def: { name: "write", inputSchema: { type: "object" }, riskTier: "high" }, handler: async () => ({ text: "written", isError: false }) },
+      ]),
+    });
+    const executor = new RunExecutor({ db, provider: new MockModelProvider([writeCall, final("all done")]), tools: proxy });
+    return { db, app: buildApp({ db, executor }) };
+  }
+  const governedAgent: AgentSpec = { ...agent, allowedTools: ["fs.*"], policyId: "strict" };
+
+  it("rejects an invalid policy body and accepts a valid one", async () => {
+    const { app } = governed();
+    expect((await app.inject({ method: "PUT", url: "/v1/policies/strict", payload: { rules: [{ nope: 1 }] } })).statusCode).toBe(400);
+    const ok = await app.inject({
+      method: "PUT",
+      url: "/v1/policies/strict",
+      payload: { rules: [{ id: "h", name: "h", match: { tool: "fs.write" }, action: "hold" }] },
+    });
+    expect(ok.statusCode).toBe(204);
+  });
+
+  it("holds a risky call, lists it, and resumes the run when approved over HTTP", async () => {
+    const { app } = governed();
+    await app.inject({
+      method: "PUT",
+      url: "/v1/policies/strict",
+      payload: { rules: [{ id: "h", name: "h", match: { tool: "fs.write" }, action: "hold" }] },
+    });
+    const { id } = (await app.inject({ method: "POST", url: "/v1/runs", payload: { agent: governedAgent, input: "go" } })).json<{ id: string }>();
+    const pending = await waitFor(async () => {
+      const r = (await app.inject({ method: "GET", url: "/v1/approvals?status=pending" })).json<Array<{ id: string; runId: string; toolName: string }>>();
+      return r.length ? r : undefined;
+    });
+    expect(pending[0]).toMatchObject({ runId: id, toolName: "fs.write" });
+    expect((await app.inject({ method: "GET", url: `/v1/runs/${id}` })).json<{ status: string }>().status).toBe("waiting_approval");
+
+    const res = await app.inject({ method: "POST", url: `/v1/approvals/${pending[0]!.id}/approve`, payload: { decidedBy: "alice" } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json<{ status: string; decidedBy: string }>()).toMatchObject({ status: "approved", decidedBy: "alice" });
+    await waitFor(async () => ((await app.inject({ method: "GET", url: `/v1/runs/${id}` })).json<{ status: string }>().status === "completed" ? true : undefined));
+
+    const again = await app.inject({ method: "POST", url: `/v1/approvals/${pending[0]!.id}/reject`, payload: {} });
+    expect(again.statusCode).toBe(409);
+  });
+
+  it("returns 404 for an unknown approval and 400 for a bad status filter", async () => {
+    const { app } = governed();
+    expect((await app.inject({ method: "POST", url: "/v1/approvals/nope/approve", payload: {} })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: "/v1/approvals?status=bogus" })).statusCode).toBe(400);
+  });
+
+  it("streams approval_requested for a waiting run", async () => {
+    const { app, db } = governed();
+    await db.putPolicy("strict", [{ id: "h", name: "h", match: { tool: "fs.write" }, action: "hold" }]);
+    const { id } = (await app.inject({ method: "POST", url: "/v1/runs", payload: { agent: governedAgent, input: "go" } })).json<{ id: string }>();
+    await waitFor(async () => ((await db.listApprovals("pending")).length ? true : undefined));
+    // Stream stays open for a waiting run: approve from another task so the response can finish.
+    const stream = app.inject({ method: "GET", url: `/v1/runs/${id}/stream` });
+    const [approval] = await db.listApprovals("pending");
+    await new Promise((r) => setTimeout(r, 50));
+    await app.inject({ method: "POST", url: `/v1/approvals/${approval!.id}/approve`, payload: {} });
+    const body = (await stream).body;
+    expect(body).toContain("event: approval_requested");
+    expect(body).toContain("event: approval_decided");
+    expect(body).toContain("event: run_completed");
   });
 });

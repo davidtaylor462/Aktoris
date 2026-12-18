@@ -71,3 +71,31 @@ describe("sqlite Db", () => {
     db2.close();
   });
 });
+
+describe("policies and approvals", () => {
+  it("upserts and reads policy rules", async () => {
+    const db = createSqliteDb(":memory:");
+    expect(await db.getPolicy("p")).toBeNull();
+    const rules = [{ id: "r", name: "r", match: { tool: "x" }, action: "hold" as const }];
+    await db.putPolicy("p", rules);
+    await db.putPolicy("p", [...rules, { id: "s", name: "s", match: {}, action: "deny" as const }]);
+    expect((await db.getPolicy("p"))?.map((r) => r.id)).toEqual(["r", "s"]);
+  });
+
+  it("creates, lists, and decides approvals exactly once", async () => {
+    const db = createSqliteDb(":memory:");
+    const agentId = await db.saveAgent(spec);
+    const run = await db.createRun({ agentId, input: "x" });
+    const step = await db.appendStep({ runId: run.id, seq: 0, type: "tool_call", idempotencyKey: "k", input: {}, status: "pending" });
+    const a = await db.createApproval({ runId: run.id, stepId: step.id, toolName: "fs.write", args: { p: 1 }, reason: "needs review" });
+    expect(a.status).toBe("pending");
+    expect((await db.getApprovalByStep(step.id))?.id).toBe(a.id);
+    expect((await db.listApprovals("pending")).map((x) => x.id)).toEqual([a.id]);
+    const decided = await db.decideApproval(a.id, "approved", "alice");
+    expect(decided).toMatchObject({ status: "approved", decidedBy: "alice" });
+    await expect(db.decideApproval(a.id, "rejected", "bob")).rejects.toThrow(/already/i);
+    expect((await db.getApproval(a.id))?.status).toBe("approved");
+    expect(await db.listApprovals("pending")).toEqual([]);
+    expect((await db.listApprovals()).length).toBe(1);
+  });
+});

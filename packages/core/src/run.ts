@@ -49,10 +49,29 @@ export const RunStep = z.object({
 });
 export type RunStep = z.infer<typeof RunStep>;
 
+export const ApprovalStatus = z.enum(["pending", "approved", "rejected", "expired"]);
+export type ApprovalStatus = z.infer<typeof ApprovalStatus>;
+
+export const Approval = z.object({
+  id: z.string(),
+  runId: z.string(),
+  stepId: z.string(),
+  toolName: z.string(),
+  args: z.unknown(),
+  reason: z.string().nullable(),
+  status: ApprovalStatus,
+  decidedBy: z.string().nullable(),
+  decidedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type Approval = z.infer<typeof Approval>;
+
 /** Events emitted by the executor and streamed over SSE. */
 export const RunEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("step_started"), runId: z.string(), step: RunStep }),
   z.object({ type: z.literal("step_completed"), runId: z.string(), step: RunStep }),
+  z.object({ type: z.literal("approval_requested"), runId: z.string(), approval: Approval }),
+  z.object({ type: z.literal("approval_decided"), runId: z.string(), approval: Approval }),
   z.object({ type: z.literal("run_completed"), runId: z.string(), run: Run }),
   z.object({ type: z.literal("run_failed"), runId: z.string(), run: Run }),
 ]);

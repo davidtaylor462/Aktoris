@@ -79,8 +79,16 @@ export async function runCommand(opts: RunOptions): Promise<number> {
 
     for await (const ev of readEvents(stream.body)) {
       if (ev.type === "step_completed") {
-        const out = ev.step.output as { text?: string } | null;
-        io.out(`${out?.text ?? ""}\n`);
+        if (ev.step.type === "tool_call") {
+          const input = ev.step.input as { name: string };
+          const out = ev.step.output as { decision: { action: string }; result: { text: string } };
+          io.out(`[tool ${input.name}] ${out.decision.action}: ${out.result.text}\n`);
+        } else {
+          const out = ev.step.output as { text?: string } | null;
+          if (out?.text) io.out(`${out.text}\n`);
+        }
+      } else if (ev.type === "approval_requested") {
+        io.err(`approval required for ${ev.approval.toolName} — run: aktoris approve ${ev.approval.id}\n`);
       } else if (ev.type === "run_failed") {
         io.err(`run failed: ${ev.run.error ?? "unknown error"}\n`);
         return 1;
