@@ -1,0 +1,39 @@
+/**
+ * Idempotent PostgreSQL DDL, one statement per entry (the extended query protocol rejects multi-statement
+ * strings). Keep in sync with postgres/schema.ts.
+ */
+export const POSTGRES_DDL: string[] = [
+  `CREATE TABLE IF NOT EXISTS agents (
+     ord BIGINT GENERATED ALWAYS AS IDENTITY, id TEXT PRIMARY KEY, slug TEXT NOT NULL, version INTEGER NOT NULL,
+     spec_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active')`,
+  `CREATE TABLE IF NOT EXISTS runs (
+     ord BIGINT GENERATED ALWAYS AS IDENTITY, id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, parent_run_id TEXT,
+     parent_step_key TEXT, lease_owner TEXT, lease_expires_at BIGINT, thread_id TEXT, status TEXT NOT NULL,
+     input_json TEXT NOT NULL, output_json TEXT, error TEXT, cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+     tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, started_at TEXT, ended_at TEXT)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS runs_parent_step ON runs (parent_run_id, parent_step_key) WHERE parent_step_key IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS runs_thread ON runs (thread_id)`,
+  `CREATE INDEX IF NOT EXISTS runs_status ON runs (status)`,
+  `CREATE TABLE IF NOT EXISTS run_steps (
+     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, seq INTEGER NOT NULL, type TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+     input_json TEXT NOT NULL, output_json TEXT, status TEXT NOT NULL, latency_ms INTEGER,
+     cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS run_steps_run_seq ON run_steps (run_id, seq)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS run_steps_run_key ON run_steps (run_id, idempotency_key)`,
+  `CREATE INDEX IF NOT EXISTS run_steps_run ON run_steps (run_id)`,
+  `CREATE TABLE IF NOT EXISTS policies (id TEXT PRIMARY KEY, name TEXT NOT NULL, rules_json TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS approvals (
+     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_id TEXT NOT NULL, tool_name TEXT NOT NULL, args_json TEXT NOT NULL,
+     reason TEXT, status TEXT NOT NULL DEFAULT 'pending', decided_by TEXT, decided_at TEXT, created_at TEXT NOT NULL DEFAULT '')`,
+  `CREATE TABLE IF NOT EXISTS audit_events (
+     ord BIGINT GENERATED ALWAYS AS IDENTITY, id TEXT PRIMARY KEY, run_id TEXT, actor TEXT NOT NULL,
+     event_type TEXT NOT NULL, payload_json TEXT NOT NULL, prev_hash TEXT, hash TEXT NOT NULL, timestamp TEXT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS audit_run ON audit_events (run_id)`,
+  `CREATE TABLE IF NOT EXISTS schedules (
+     ord BIGINT GENERATED ALWAYS AS IDENTITY, id TEXT PRIMARY KEY, agent TEXT NOT NULL, input TEXT NOT NULL, cron TEXT NOT NULL,
+     enabled BOOLEAN NOT NULL DEFAULT TRUE, thread_id TEXT, next_run_at TEXT, last_run_at TEXT, last_run_id TEXT)`,
+  `CREATE TABLE IF NOT EXISTS memory_entries (
+     ord BIGINT GENERATED ALWAYS AS IDENTITY, namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+     embedding_json TEXT, updated_at TEXT NOT NULL)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS memory_ns_key ON memory_entries (namespace, key)`,
+];

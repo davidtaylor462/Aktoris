@@ -1,11 +1,12 @@
 import type { FastifyInstance } from "fastify";
-import { createSqliteDb } from "@aktoris/db";
+import { createPostgresDb, createSqliteDb, type Db } from "@aktoris/db";
 import { HashEmbedder, MemoryService, createOpenAICompatEmbedder, type Embedder } from "@aktoris/memory";
-import { McpToolProvider, ToolProxy, envVault, type SecretVault } from "@aktoris/mcp-proxy";
+import { DockerSandboxDriver, LocalRestrictedDriver, McpToolProvider, ToolProxy, envVault, type SandboxDriver, type SecretVault } from "@aktoris/mcp-proxy";
 import type { Router } from "@aktoris/model-router";
 import { buildApp } from "./app";
 import { loadMcpConfig } from "./config";
 import { RunExecutor, type ToolRunner } from "./executor";
+import { AuditLog, OtelTracer, type Tracer } from "@aktoris/telemetry";
 import { Scheduler } from "./scheduler";
 import { Worker } from "./worker";
 
@@ -17,7 +18,17 @@ export interface StartedServer {
 
 /** Opens the DB, resumes interrupted runs, and listens. Used by `main.ts` and `aktoris dev`. */
 export interface StartOptions {
+  /** SQLite file (or ":memory:"). Ignored when `db` or `databaseUrl` is given. */
   dbPath: string;
+  /** PostgreSQL connection string; takes precedence over `dbPath`. */
+  databaseUrl?: string;
+  /** A ready-made Db (tests, embedding). Takes precedence over everything else; the caller owns its lifetime. */
+  db?: Db;
+  /** Export traces over OTLP/HTTP to this URL. */
+  otlpEndpoint?: string;
+  tracer?: Tracer;
+  /** Enables the `aktoris.exec` tool. "local" is for development only (no isolation). */
+  sandbox?: "docker" | "local" | SandboxDriver;
   port: number;
   router: Router;
   mcpConfigPath?: string;
@@ -34,10 +45,15 @@ export interface StartOptions {
   schedulerPollMs?: number;
   maxDepth?: number;
   maxFanout?: number;
+  /** Directory of the built dashboard to serve at `/` (apps/web/dist). */
+  webRoot?: string;
 }
 
 export async function startServer(opts: StartOptions): Promise<StartedServer> {
-  const db = createSqliteDb(opts.dbPath);
+  const ownsDb = !opts.db;
+  const db = opts.db ?? (opts.databaseUrl ? await createPostgresDb(opts.databaseUrl) : createSqliteDb(opts.dbPath));
+  const tracer = opts.tracer ?? (opts.otlpEndpoint ? new OtelTracer({ endpoint: opts.otlpEndpoint }) : undefined);
+  const sandbox = opts.sandbox === "docker" ? new DockerSandboxDriver() : opts.sandbox === "local" ? new LocalRestrictedDriver() : opts.sandbox;
   let proxy: ToolProxy | undefined;
   if (!opts.tools && opts.mcpConfigPath) {
     const vault = opts.vault ?? envVault();
@@ -51,6 +67,8 @@ export async function startServer(opts: StartOptions): Promise<StartedServer> {
       : new HashEmbedder());
   // The worker is created after the executor but the executor needs to wake it: bridge with a late-bound hook.
   const hook: { wake: () => void } = { wake: () => {} };
+  const audit = new AuditLog(db);
+  const logAuditError = { fn: (_t: string, _e: unknown) => {} };
   const executor = new RunExecutor({
     db,
     provider: (spec) => opts.router.get(spec.model.provider),
@@ -60,8 +78,13 @@ export async function startServer(opts: StartOptions): Promise<StartedServer> {
     maxDepth: opts.maxDepth,
     maxFanout: opts.maxFanout,
     scheduler: { wake: () => hook.wake() },
+    audit,
+    tracer,
+    sandbox,
+    onAuditError: (t, e) => logAuditError.fn(t, e),
   });
-  const app = buildApp({ db, executor, queue: { wake: () => hook.wake() } });
+  const app = buildApp({ db, executor, audit, webRoot: opts.webRoot, queue: { wake: () => hook.wake() } });
+  logAuditError.fn = (eventType, err) => app.log.error({ err, eventType }, "audit write failed");
   const onError = (id: string, err: unknown) => app.log.error({ err, id }, "background task failed");
   const worker = new Worker({ db, executor, concurrency: opts.workerConcurrency, pollMs: opts.workerPollMs, leaseMs: opts.leaseMs, onError });
   const scheduler = new Scheduler({ db, wake: () => worker.wake(), pollMs: opts.schedulerPollMs, onError });
@@ -80,7 +103,8 @@ export async function startServer(opts: StartOptions): Promise<StartedServer> {
       await worker.stop();
       await app.close();
       await proxy?.close();
-      db.close();
+      await tracer?.shutdown();
+      if (ownsDb) await db.close();
     },
   };
 }

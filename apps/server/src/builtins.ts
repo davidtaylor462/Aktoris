@@ -6,6 +6,11 @@ export const BUILTIN_PREFIX = "aktoris.";
 export const isBuiltin = (name: string): boolean => name.startsWith(BUILTIN_PREFIX);
 
 export const HandoffArgs = z.object({ agent: z.string().min(1), input: z.string() });
+export const ExecArgs = z.object({
+  language: z.enum(["python", "node", "sh"]),
+  code: z.string().min(1).max(100_000),
+  timeoutMs: z.number().int().min(100).max(120_000).optional(),
+});
 export const FanoutArgs = z.object({ tasks: z.array(HandoffArgs).min(1) });
 const scope = MemoryScope.default("agent");
 export const MemorySetArgs = z.object({ key: z.string(), value: z.string(), scope });
@@ -15,7 +20,7 @@ export const MemorySearchArgs = z.object({ query: z.string(), scope, limit: z.nu
 
 const scopeProp = { type: "string", enum: ["agent", "thread", "run"], description: "Memory scope (default: agent)" };
 
-export function builtinToolDefs(memoryEnabled: boolean): ToolDef[] {
+export function builtinToolDefs(memoryEnabled: boolean, sandboxEnabled = false): ToolDef[] {
   const defs: ToolDef[] = [
     {
       name: "aktoris.handoff",
@@ -47,6 +52,22 @@ export function builtinToolDefs(memoryEnabled: boolean): ToolDef[] {
       riskTier: "medium",
     },
   ];
+  if (sandboxEnabled) {
+    defs.push({
+      name: "aktoris.exec",
+      description: "Run a code snippet in an isolated sandbox (no network, no access to host files or credentials). Returns exit code, stdout and stderr.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          language: { type: "string", enum: ["python", "node", "sh"] },
+          code: { type: "string", description: "Source code to run" },
+          timeoutMs: { type: "number", description: "Wall-clock limit in ms (default 10000, max 120000)" },
+        },
+        required: ["language", "code"],
+      },
+      riskTier: "high",
+    });
+  }
   if (memoryEnabled) {
     defs.push(
       {

@@ -4,11 +4,23 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": {
+    ".": "./src/index.ts",
+    "./pglite": "./src/postgres/pglite.ts"
+  },
   "scripts": {
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": { "@aktoris/core": "workspace:*", "better-sqlite3": "^12.0.0", "drizzle-orm": "^0.44.0" },
-  "devDependencies": { "@types/better-sqlite3": "^7.6.0" }
+  "dependencies": {
+    "@aktoris/core": "workspace:*",
+    "better-sqlite3": "^12.0.0",
+    "drizzle-orm": "^0.44.0",
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.0",
+    "@types/pg": "^8.11.0",
+    "@electric-sql/pglite": "^0.3.0"
+  }
 }

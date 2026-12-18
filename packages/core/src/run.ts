@@ -36,6 +36,10 @@ export const Run = z.object({
 });
 export type Run = z.infer<typeof Run>;
 
+/** A run as the HTTP API returns it: the stored run plus the human-readable agent it ran. */
+export const RunView = Run.extend({ agentSlug: z.string().nullable().default(null) });
+export type RunView = z.infer<typeof RunView>;
+
 export const RunStep = z.object({
   id: z.string(),
   runId: z.string(),

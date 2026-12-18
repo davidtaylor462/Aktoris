@@ -1,0 +1,10 @@
+**/node_modules
+**/dist
+.git
+.turbo
+*.db
+*.db-wal
+*.db-shm
+docs
+sdks
+.superpowers

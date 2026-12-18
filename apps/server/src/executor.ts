@@ -14,9 +14,13 @@ import type {
 import { ModelResponse as ModelResponseSchema } from "@aktoris/core";
 import type { Db } from "@aktoris/db";
 import type { ModelProvider } from "@aktoris/model-router";
+import { createHash } from "node:crypto";
+import { NoopTracer, safeTracer, type AuditRecord, type SpanHandle, type Tracer } from "@aktoris/telemetry";
+import { formatExecResult, type SandboxDriver } from "@aktoris/mcp-proxy";
 import { namespaceFor, type MemoryService } from "@aktoris/memory";
 import { checkBudget, evaluatePolicy, globMatch, redactString, redactValue } from "@aktoris/policy";
 import {
+  ExecArgs,
   FanoutArgs,
   HandoffArgs,
   MemoryDeleteArgs,
@@ -53,6 +57,13 @@ export interface ExecutorOptions {
    * executor resumes them directly (embedded/test mode).
    */
   scheduler?: { wake(): void };
+  /** Tamper-evident ledger. When set, audit failures fail closed (see `audit()`). */
+  audit?: { record(r: AuditRecord): Promise<unknown> };
+  onAuditError?: (eventType: string, err: unknown) => void;
+  /** OpenTelemetry-style tracer. Spans carry gen_ai.* metadata only, never prompts, arguments or outputs. */
+  tracer?: Tracer;
+  /** Enables the `aktoris.exec` built-in. Absent means the tool does not exist for any agent. */
+  sandbox?: SandboxDriver;
 }
 
 interface RunCtx {
@@ -92,7 +103,14 @@ export class RunExecutor {
   private readonly listeners = new Map<string, Set<Listener>>();
   private readonly inflight = new Map<string, Promise<Run>>();
 
-  constructor(private readonly opts: ExecutorOptions) {}
+  private readonly tracer: Tracer;
+  /** Live span of each executing run, and of its currently executing tool call (the parent of sub-agent runs). */
+  private readonly runSpans = new Map<string, SpanHandle>();
+  private readonly toolSpans = new Map<string, SpanHandle>();
+
+  constructor(private readonly opts: ExecutorOptions) {
+    this.tracer = safeTracer(opts.tracer ?? new NoopTracer());
+  }
 
   subscribe(runId: string, listener: Listener): () => void {
     let set = this.listeners.get(runId);
@@ -145,11 +163,57 @@ export class RunExecutor {
     if (parent?.status === "waiting_approval") await this.requeue(parent.id);
   }
 
+  /**
+   * Appends to the audit ledger. Never throws: returns false when the write failed, so the caller can fail
+   * closed in the way that fits the event (deny a tool call, fail the run).
+   */
+  private async audit(runId: string, eventType: string, payload: unknown, actor = "executor"): Promise<boolean> {
+    if (!this.opts.audit) return true;
+    try {
+      await this.opts.audit.record({ runId, actor, eventType, payload });
+      return true;
+    } catch (err) {
+      this.opts.onAuditError?.(eventType, err);
+      return false;
+    }
+  }
+
   private emit(runId: string, event: RunEvent): void {
     for (const l of this.listeners.get(runId) ?? []) l(event);
   }
 
+  /** One span per execution pass: a resume after an approval starts a fresh `invoke_agent` span for the same run. */
   private async doExecute(runId: string): Promise<Run> {
+    const first = await this.opts.db.getRun(runId);
+    if (!first) throw new Error(`run not found: ${runId}`);
+    if (TERMINAL.has(first.status)) return first;
+    const agent = await this.opts.db.getAgent(first.agentId);
+    const parent = first.parentRunId ? (this.toolSpans.get(first.parentRunId) ?? null) : null;
+    const span = this.tracer.startSpan(`invoke_agent ${agent?.slug ?? first.agentId}`, {
+      parent,
+      attributes: {
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": agent?.slug,
+        "gen_ai.agent.id": first.agentId,
+        "aktoris.run.id": runId,
+        ...(first.parentRunId ? { "aktoris.parent_run.id": first.parentRunId } : {}),
+      },
+    });
+    this.runSpans.set(runId, span);
+    try {
+      const run = await this.runPass(runId);
+      span.setAttributes({ "aktoris.run.status": run.status, "gen_ai.usage.input_tokens": run.tokensIn, "gen_ai.usage.output_tokens": run.tokensOut, "aktoris.cost_usd": run.costUsd });
+      span.end(run.status === "failed" || run.status === "budget_exceeded" ? { error: run.error ?? run.status } : undefined);
+      return run;
+    } catch (err) {
+      span.end({ error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    } finally {
+      this.runSpans.delete(runId);
+    }
+  }
+
+  private async runPass(runId: string): Promise<Run> {
     const { db } = this.opts;
     let run = await db.getRun(runId);
     if (!run) throw new Error(`run not found: ${runId}`);
@@ -168,11 +232,15 @@ export class RunExecutor {
     }
 
     const proxyDefs = this.opts.tools ? await this.opts.tools.listTools().catch(() => []) : [];
-    const allToolDefs = [...proxyDefs, ...builtinToolDefs(this.opts.memory !== undefined)];
+    const allToolDefs = [...proxyDefs, ...builtinToolDefs(this.opts.memory !== undefined, this.opts.sandbox !== undefined)];
     const visible = allToolDefs.filter((t) => spec.allowedTools.some((g) => globMatch(g, t.name)));
     const riskOf = new Map(allToolDefs.map((t) => [t.name, t.riskTier]));
 
+    const firstStart = run.startedAt === null;
     run = await db.updateRun(runId, { status: "running", startedAt: run.startedAt ?? new Date().toISOString() });
+    if (firstStart && !(await this.audit(runId, "run.started", { agent: spec.slug, version: spec.version, model: spec.model, input: run.input }))) {
+      return this.finish(runId, "failed", "audit write failed (run.started): refusing to run unaudited");
+    }
 
     const steps = new Map((await db.listSteps(runId)).map((s) => [s.seq, s]));
     const history: ChatMessage[] = [
@@ -220,11 +288,29 @@ export class RunExecutor {
         });
         this.emit(runId, { type: "step_started", runId, step });
         const t0 = Date.now();
+        const llmSpan = this.tracer.startSpan(`chat ${spec.model.model}`, {
+          parent: this.runSpans.get(runId) ?? null,
+          attributes: {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": spec.model.provider,
+            "gen_ai.request.model": spec.model.model,
+            "gen_ai.request.max_tokens": spec.model.maxTokens,
+            "aktoris.step.seq": seq,
+          },
+        });
         try {
           response = await provider.complete(request);
+          llmSpan.setAttributes({
+            "gen_ai.usage.input_tokens": response.usage.tokensIn,
+            "gen_ai.usage.output_tokens": response.usage.tokensOut,
+            "aktoris.cost_usd": response.costUsd,
+          });
+          llmSpan.end();
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          llmSpan.end({ error: message });
           await db.updateStep(step.id, { status: "failed", output: { error: message }, latencyMs: Date.now() - t0 });
+          await this.audit(runId, "llm.error", { seq, model: spec.model.model, error: message });
           return this.finish(runId, "failed", `llm_call failed at step ${seq}: ${message}`);
         }
         step = await db.updateStep(step.id, {
@@ -234,6 +320,17 @@ export class RunExecutor {
           costUsd: response.costUsd,
         });
         this.emit(runId, { type: "step_completed", runId, step });
+        const audited = await this.audit(runId, "llm.call", {
+          seq,
+          model: spec.model.model,
+          requestSha256: createHash("sha256").update(JSON.stringify(request)).digest("hex"),
+          messageCount: request.messages.length,
+          text: response.text,
+          toolCalls: response.toolCalls,
+          usage: response.usage,
+          costUsd: response.costUsd,
+        });
+        if (!audited) return this.finish(runId, "failed", `audit write failed (llm.call at step ${seq})`);
       }
       seq++;
 
@@ -279,7 +376,7 @@ export class RunExecutor {
       input = step.input as ToolStepInput; // resumed: never re-evaluate, the recorded decision stands
     } else {
       const totals = await this.totals(runId);
-      const decision = evaluatePolicy(a.rules, {
+      let decision = evaluatePolicy(a.rules, {
         tool: a.call.name,
         args: a.call.args,
         allowedTools: a.ctx.spec.allowedTools,
@@ -291,6 +388,12 @@ export class RunExecutor {
         args: decision.action === "redact" ? (redactValue(a.call.args) as Record<string, unknown>) : a.call.args,
         decision,
       };
+      // Invariant 2: if the decision cannot be written to the ledger, the call does not happen.
+      const recorded = await this.audit(runId, "tool.decision", { seq: a.seq, tool: input.name, args: input.args, riskTier: a.riskTier, decision }, "policy");
+      if (!recorded) {
+        decision = { action: "deny", reason: "audit log unavailable; refusing to act unaudited (fail-closed)" };
+        input = { ...input, decision };
+      }
       step = await db.appendStep({
         runId,
         seq: a.seq,
@@ -301,10 +404,41 @@ export class RunExecutor {
       });
     }
     const { decision } = input;
-    const finish = async (result: ToolResult, usage?: Usage): Promise<ToolResult> => {
+    const toolSpan = this.tracer.startSpan(`execute_tool ${input.name}`, {
+      parent: this.runSpans.get(runId) ?? null,
+      attributes: {
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": input.name,
+        "aktoris.policy.decision": decision.action,
+        "aktoris.risk_tier": a.riskTier,
+        "aktoris.step.seq": a.seq,
+      },
+    });
+    this.toolSpans.set(runId, toolSpan);
+    try {
+      return await this.runToolStep(a, { step, input, key, decision, toolSpan });
+    } finally {
+      this.toolSpans.delete(runId);
+      toolSpan.end(); // no-op when already ended with a result
+    }
+  }
+
+  private async runToolStep(
+    a: Parameters<RunExecutor["toolStep"]>[0],
+    s: { step: RunStep; input: ToolStepInput; key: string; decision: ToolStepInput["decision"]; toolSpan: SpanHandle },
+  ): Promise<ToolResult | typeof PAUSED> {
+    const { db } = this.opts;
+    const runId = a.ctx.run.id;
+    const { step, input, key, decision, toolSpan } = s;
+    const timing: { execStartedAt?: number } = {}; // wall time of the execution itself, excluding any wait for approval
+    const finish = async (result: ToolResult, usage?: Usage, executed = false): Promise<ToolResult> => {
+      toolSpan.setAttributes({ "aktoris.tool.executed": executed });
+      toolSpan.end(result.isError ? { error: result.text.slice(0, 200) } : undefined);
+      await this.audit(runId, "tool.result", { seq: a.seq, tool: input.name, executed, isError: result.isError, text: result.text.slice(0, 4000), ...(usage ? { usage } : {}) });
       const done = await db.updateStep(step.id, {
         status: "completed",
         output: { decision, result, ...(usage ? { usage } : {}) } satisfies ToolStepOutput,
+        latencyMs: timing.execStartedAt === undefined ? 0 : Date.now() - timing.execStartedAt,
         ...(usage ? { costUsd: usage.costUsd } : {}),
       });
       this.emit(runId, { type: "step_completed", runId, step: done });
@@ -326,7 +460,10 @@ export class RunExecutor {
         args: input.args,
         reason: decision.reason,
       });
-      if (isNew) this.emit(runId, { type: "approval_requested", runId, approval });
+      if (isNew) {
+        this.emit(runId, { type: "approval_requested", runId, approval });
+        await this.audit(runId, "approval.requested", { approvalId: approval.id, tool: input.name, args: input.args, reason: decision.reason }, "policy");
+      }
       
       if (approval.status === "pending" && this.opts.approvalTtlMs !== undefined) {
         if (Date.now() - Date.parse(approval.createdAt) > this.opts.approvalTtlMs) {
@@ -341,6 +478,14 @@ export class RunExecutor {
         if (fresh?.status !== "pending") await this.requeue(runId);
         return PAUSED;
       }
+      // The decision is audited when the call is released: if that cannot be written, the call is refused.
+      const decided = await this.audit(
+        runId,
+        "approval.decided",
+        { approvalId: approval.id, tool: input.name, status: approval.status, decidedBy: approval.decidedBy, decidedAt: approval.decidedAt },
+        approval.decidedBy && approval.decidedBy !== "system" ? `human:${approval.decidedBy}` : "system",
+      );
+      if (!decided) return finish({ text: "Error: denied by policy: audit log unavailable; refusing to act unaudited (fail-closed)", isError: true });
       if (approval.status !== "approved") {
         const why = approval.status === "expired" ? "approval expired" : "rejected by approver";
         return finish({ text: `Error: tool call not executed: ${why}`, isError: true });
@@ -350,6 +495,7 @@ export class RunExecutor {
     // allow / redact / approved hold: execute at the proxy boundary.
     let result: ToolResult;
     let usage: Usage | undefined;
+    timing.execStartedAt = Date.now();
     try {
       if (isBuiltin(input.name)) {
         const out = await this.runBuiltin(a.ctx, input.name, input.args, key);
@@ -364,7 +510,7 @@ export class RunExecutor {
       result = { text: `Error: ${err instanceof Error ? err.message : String(err)}`, isError: true };
     }
     if (decision.action === "redact") result = { ...result, text: redactString(result.text) };
-    return finish(result, usage);
+    return finish(result, usage, true);
   }
 
   // ---------------------------------------------------------------- built-in tools
@@ -391,6 +537,16 @@ export class RunExecutor {
         if (out === PAUSED) return PAUSED;
         const payload = out.outcomes.map((o, i) => ({ agent: (tasks[i] as { agent: string }).agent, ok: o.ok, text: o.text }));
         return { result: { text: JSON.stringify(payload), isError: false }, usage: out.usage };
+      }
+      case "aktoris.exec": {
+        if (!this.opts.sandbox) return { result: { text: "Error: no sandbox is configured on this server", isError: true } };
+        const parsed = ExecArgs.safeParse(args);
+        if (!parsed.success) return { result: { text: `Error: invalid arguments: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`, isError: true } };
+        try {
+          return { result: formatExecResult(await this.opts.sandbox.exec(parsed.data)) };
+        } catch (err) {
+          return { result: { text: `Error: sandbox failure: ${err instanceof Error ? err.message : String(err)}`, isError: true } };
+        }
       }
       default:
         return { result: await this.runMemoryTool(ctx, name, args) };
@@ -523,6 +679,7 @@ export class RunExecutor {
       endedAt: new Date().toISOString(),
       ...(await this.totals(runId)),
     });
+    await this.audit(runId, "run.finished", { status, error, output, tokensIn: run.tokensIn, tokensOut: run.tokensOut, costUsd: run.costUsd });
     this.emit(runId, status === "completed" ? { type: "run_completed", runId, run } : { type: "run_failed", runId, run });
     return run;
   }

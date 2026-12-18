@@ -11,6 +11,26 @@ export interface Config {
   approvalTtlMs?: number;
   embeddingsUrl?: string;
   embeddingsModel?: string;
+  /** PostgreSQL connection string. When set, it is used instead of the SQLite file at `dbPath`. */
+  databaseUrl?: string;
+  /** OTLP/HTTP traces endpoint, e.g. http://collector:4318/v1/traces. */
+  otlpEndpoint?: string;
+  sandbox?: "docker" | "local";
+  /** Directory of the built dashboard (apps/web/dist). */
+  webRoot?: string;
+}
+
+/** The standard OTEL_EXPORTER_OTLP_* variables: a traces-specific URL wins; a base URL gets /v1/traces appended. */
+export function otlpTracesEndpoint(env: NodeJS.ProcessEnv): string | undefined {
+  if (env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) return env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT;
+  const base = env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  return base ? `${base.replace(/\/+$/, "")}/v1/traces` : undefined;
+}
+
+export function parseSandbox(v: string | undefined): "docker" | "local" | undefined {
+  if (v === undefined || v === "" || v === "off") return undefined;
+  if (v === "docker" || v === "local") return v;
+  throw new Error(`AKTORIS_SANDBOX must be "docker", "local" or "off", got "${v}"`);
 }
 
 /** Reads the MCP server list (JSON or YAML). `${secret:NAME}` placeholders stay unresolved until connect time. */
@@ -31,6 +51,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     approvalTtlMs: env.AKTORIS_APPROVAL_TTL_MS ? Number(env.AKTORIS_APPROVAL_TTL_MS) : undefined,
     embeddingsUrl: env.AKTORIS_EMBEDDINGS_URL,
     embeddingsModel: env.AKTORIS_EMBEDDINGS_MODEL,
+    databaseUrl: env.DATABASE_URL || undefined,
+    otlpEndpoint: otlpTracesEndpoint(env),
+    sandbox: parseSandbox(env.AKTORIS_SANDBOX),
+    webRoot: env.AKTORIS_WEB_ROOT || undefined,
   };
 }
 

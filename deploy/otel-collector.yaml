@@ -1,0 +1,18 @@
+# Receives Aktoris traces over OTLP/HTTP and prints them. Replace the exporter with your backend
+# (Tempo, Jaeger, Honeycomb, Datadog, ...) — see https://opentelemetry.io/docs/collector/
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+processors:
+  batch: {}
+exporters:
+  debug:
+    verbosity: basic
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]

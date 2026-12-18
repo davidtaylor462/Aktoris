@@ -1,0 +1,44 @@
+# Production-shaped stack: Aktoris + PostgreSQL + an OpenTelemetry collector.
+#   ANTHROPIC_API_KEY=... docker compose up --build
+# Dashboard and API: http://localhost:4317
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: aktoris
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aktoris-dev-only}
+      POSTGRES_DB: aktoris
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aktoris -d aktoris"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.1
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./deploy/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+
+  aktoris:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    ports:
+      - "${AKTORIS_PORT:-4317}:4317"
+    environment:
+      DATABASE_URL: postgres://aktoris:${POSTGRES_PASSWORD:-aktoris-dev-only}@postgres:5432/aktoris
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      # Model providers: set whichever you use (see README).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+    restart: unless-stopped
+
+volumes:
+  pgdata:

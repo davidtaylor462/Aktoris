@@ -1,77 +1,15 @@
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { AgentSpec, PolicyRule, type MemoryEntry, type Schedule, type ScheduleSpec, type Approval, type ApprovalStatus, type Run, type RunStatus, type RunStep, type StepStatus, type StepType } from "@aktoris/core";
-import type { StoredAgent, StoredMemory, AppendStepInput, CreateApprovalInput, CreateRunInput, Db, RunPatch, StepPatch } from "../adapter";
+import { AgentSpec, PolicyRule, type MemoryEntry, type Schedule, type ScheduleSpec, type Approval, type ApprovalStatus, type Run, type RunStep } from "@aktoris/core";
+import type { AuditDraft, StoredAgent, StoredMemory, AppendStepInput, CreateApprovalInput, CreateRunInput, Db, RunPatch, StepPatch } from "../adapter";
 import { migrate } from "../migrate";
-import { agents, approvals, memoryEntries, policies, runs, runSteps, schedules } from "./schema";
+import { rekey, stepsToCopy } from "../fork";
+import { toApproval, toAudit, toRun, toSchedule, toStep } from "../mappers";
+import { agents, approvals, auditEvents, memoryEntries, policies, runs, runSteps, schedules } from "./schema";
 
 const json = (v: unknown): string => JSON.stringify(v ?? null);
-
-function toRun(r: typeof runs.$inferSelect): Run {
-  return {
-    id: r.id,
-    agentId: r.agentId,
-    parentRunId: r.parentRunId,
-    parentStepKey: r.parentStepKey,
-    threadId: r.threadId,
-    status: r.status as RunStatus,
-    input: JSON.parse(r.inputJson),
-    output: r.outputJson === null ? null : JSON.parse(r.outputJson),
-    error: r.error,
-    costUsd: r.costUsd,
-    tokensIn: r.tokensIn,
-    tokensOut: r.tokensOut,
-    startedAt: r.startedAt,
-    endedAt: r.endedAt,
-  };
-}
-
-function toStep(s: typeof runSteps.$inferSelect): RunStep {
-  return {
-    id: s.id,
-    runId: s.runId,
-    seq: s.seq,
-    type: s.type as StepType,
-    idempotencyKey: s.idempotencyKey,
-    input: JSON.parse(s.inputJson),
-    output: s.outputJson === null ? null : JSON.parse(s.outputJson),
-    status: s.status as StepStatus,
-    latencyMs: s.latencyMs,
-    costUsd: s.costUsd,
-    createdAt: s.createdAt,
-  };
-}
-
-function toSchedule(s: typeof schedules.$inferSelect): Schedule {
-  return {
-    id: s.id,
-    agent: s.agent,
-    input: s.input,
-    cron: s.cron,
-    enabled: s.enabled,
-    threadId: s.threadId ?? undefined,
-    nextRunAt: s.nextRunAt,
-    lastRunAt: s.lastRunAt,
-    lastRunId: s.lastRunId,
-  };
-}
-
-function toApproval(a: typeof approvals.$inferSelect): Approval {
-  return {
-    id: a.id,
-    runId: a.runId,
-    stepId: a.stepId,
-    toolName: a.toolName,
-    args: JSON.parse(a.argsJson),
-    reason: a.reason,
-    status: a.status,
-    decidedBy: a.decidedBy,
-    decidedAt: a.decidedAt,
-    createdAt: a.createdAt,
-  };
-}
 
 export function createSqliteDb(path: string): Db {
   const sqlite = new Database(path);
@@ -204,6 +142,56 @@ export function createSqliteDb(path: string): Db {
     async listRunsByThread(threadId) {
       return d.select().from(runs).where(eq(runs.threadId, threadId)).orderBy(sql`rowid`).all().map(toRun);
     },
+    async listRuns(opts = {}) {
+      const conds = [
+        ...(opts.statuses ? [inArray(runs.status, opts.statuses)] : []),
+        ...(opts.topLevelOnly ? [isNull(runs.parentRunId)] : []),
+      ];
+      const q = d.select().from(runs);
+      const filtered = conds.length > 0 ? q.where(and(...conds)) : q;
+      return filtered.orderBy(sql`rowid DESC`).limit(opts.limit ?? 1_000_000_000).offset(opts.offset ?? 0).all().map(toRun);
+    },
+    async listChildRuns(parentRunId) {
+      return d.select().from(runs).where(eq(runs.parentRunId, parentRunId)).orderBy(sql`rowid`).all().map(toRun);
+    },
+    async forkRun(input) {
+      const newId = randomUUID();
+      sqlite
+        .transaction(() => {
+          const source = d.select().from(runs).where(eq(runs.id, input.sourceRunId)).get();
+          if (!source) throw new Error(`fork: run not found: ${input.sourceRunId}`);
+          const steps = d.select().from(runSteps).where(eq(runSteps.runId, source.id)).orderBy(asc(runSteps.seq)).all().map(toStep);
+          const copy = stepsToCopy(steps, input.fromSeq);
+          d.insert(runs).values({ id: newId, agentId: input.agentId, threadId: source.threadId, status: "queued", inputJson: json(input.input) }).run();
+          for (const s of copy) {
+            d.insert(runSteps)
+              .values({
+                id: randomUUID(),
+                runId: newId,
+                seq: s.seq,
+                type: s.type,
+                idempotencyKey: rekey(s.idempotencyKey, source.id, newId),
+                inputJson: json(s.input),
+                outputJson: s.output === null ? null : json(s.output),
+                status: s.status,
+                latencyMs: s.latencyMs,
+                costUsd: s.costUsd,
+                createdAt: s.createdAt,
+              })
+              .run();
+          }
+        })
+        .immediate();
+      return (await getRun(newId))!;
+    },
+    async listPolicies() {
+      return d
+        .select()
+        .from(policies)
+        .orderBy(asc(policies.id))
+        .all()
+        .map((row) => ({ id: row.id, rules: PolicyRule.array().parse(JSON.parse(row.rulesJson)) }));
+    },
     async claimNextRun(owner, leaseMs, now = new Date()) {
       const t = now.getTime();
       const claim = sqlite.transaction((): string | null => {
@@ -286,6 +274,38 @@ export function createSqliteDb(path: string): Db {
           updatedAt: r.updatedAt,
           embedding: r.embeddingJson ? (JSON.parse(r.embeddingJson) as number[]) : null,
         }));
+    },
+    async appendAudit(draft: AuditDraft, hash) {
+      const payloadJson = json(draft.payload);
+      sqlite
+        .transaction(() => {
+          const head = sqlite.prepare("SELECT hash FROM audit_events ORDER BY rowid DESC LIMIT 1").get() as { hash: string } | undefined;
+          const prevHash = head?.hash ?? null;
+          d.insert(auditEvents)
+            .values({
+              id: draft.id,
+              runId: draft.runId,
+              actor: draft.actor,
+              eventType: draft.eventType,
+              payloadJson,
+              prevHash,
+              hash: hash(prevHash),
+              timestamp: draft.timestamp,
+            })
+            .run();
+        })
+        .immediate();
+      return toAudit(d.select().from(auditEvents).where(eq(auditEvents.id, draft.id)).get()!);
+    },
+    async listAudit(opts = {}) {
+      const q = d.select().from(auditEvents);
+      const filtered = opts.runId ? q.where(eq(auditEvents.runId, opts.runId)) : q;
+      const rows = filtered.orderBy(sql`rowid`).limit(opts.limit ?? 1_000_000_000).offset(opts.offset ?? 0).all();
+      return rows.map(toAudit);
+    },
+    async auditHead() {
+      const row = sqlite.prepare("SELECT COUNT(*) AS n, (SELECT hash FROM audit_events ORDER BY rowid DESC LIMIT 1) AS hash FROM audit_events").get() as { n: number; hash: string | null };
+      return row.hash ? { count: row.n, hash: row.hash } : null;
     },
     async putPolicy(id, rules) {
       const rulesJson = json(rules);

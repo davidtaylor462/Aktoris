@@ -216,3 +216,29 @@ describe("agents, threads, schedules", () => {
     expect((await app.inject({ method: "DELETE", url: "/v1/schedules/s" })).statusCode).toBe(404);
   });
 });
+
+describe("audit endpoints", () => {
+  it("lists events and verifies the chain; 404 when auditing is disabled", async () => {
+    const { AuditLog } = await import("@aktoris/telemetry");
+    const db = createSqliteDb(":memory:");
+    const audit = new AuditLog(db);
+    const executor = new RunExecutor({ db, provider: new MockModelProvider([final("x")]), audit });
+    const app = buildApp({ db, executor, audit });
+    const { id } = (await app.inject({ method: "POST", url: "/v1/runs", payload: { agent, input: "hi" } })).json<{ id: string }>();
+    await waitFor(async () => ((await app.inject({ method: "GET", url: `/v1/runs/${id}` })).json<{ status: string }>().status === "completed" ? true : undefined));
+    const events = (await app.inject({ method: "GET", url: `/v1/audit?runId=${id}` })).json<Array<{ eventType: string }>>();
+    expect(events.map((e) => e.eventType)).toEqual(["run.started", "llm.call", "run.finished"]);
+    const head = (await app.inject({ method: "GET", url: "/v1/audit/head" })).json<{ count: number; head: string }>();
+    expect(head.count).toBe(3);
+    expect(head.head).toMatch(/^[0-9a-f]{64}$/);
+    const ok = (await app.inject({ method: "GET", url: "/v1/audit/verify" })).json<{ ok: boolean; count: number; head: string }>();
+    expect(ok).toMatchObject({ ok: true, count: 3 });
+    const bad = (await app.inject({ method: "GET", url: `/v1/audit/verify?expectedHead=${"0".repeat(64)}` })).json<{ ok: boolean }>();
+    expect(bad.ok).toBe(false);
+    expect((await app.inject({ method: "GET", url: "/v1/audit/verify?expectedCount=99" })).json<{ ok: boolean }>().ok).toBe(false);
+
+    const plain = buildApp({ db, executor });
+    expect((await plain.inject({ method: "GET", url: "/v1/audit/verify" })).statusCode).toBe(404);
+    expect((await plain.inject({ method: "GET", url: "/v1/audit/head" })).statusCode).toBe(404);
+  });
+});

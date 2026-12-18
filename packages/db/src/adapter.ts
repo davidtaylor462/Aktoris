@@ -1,4 +1,4 @@
-import type { AgentSpec, Approval, ApprovalStatus, MemoryEntry, PolicyRule, Run, Schedule, ScheduleSpec, RunStatus, RunStep, StepStatus, StepType } from "@aktoris/core";
+import type { AgentSpec, Approval, AuditEvent, ApprovalStatus, MemoryEntry, PolicyRule, Run, Schedule, ScheduleSpec, RunStatus, RunStep, StepStatus, StepType } from "@aktoris/core";
 
 export interface CreateRunInput {
   agentId: string;
@@ -43,6 +43,15 @@ export interface StoredMemory extends MemoryEntry {
   embedding: number[] | null;
 }
 
+export interface AuditDraft {
+  id: string;
+  runId: string | null;
+  actor: string;
+  eventType: string;
+  payload: unknown;
+  timestamp: string;
+}
+
 export interface CreateApprovalInput {
   runId: string;
   stepId: string;
@@ -78,6 +87,18 @@ export interface Db {
   /** Moves a pending approval to a final status. Rejects if it was already decided. */
   decideApproval(id: string, status: Exclude<ApprovalStatus, "pending">, decidedBy: string): Promise<Approval>;
   findChildRun(parentRunId: string, parentStepKey: string): Promise<Run | null>;
+  /** Newest first. `topLevelOnly` excludes sub-agent runs. */
+  listRuns(opts?: { statuses?: RunStatus[]; limit?: number; offset?: number; topLevelOnly?: boolean }): Promise<Run[]>;
+  /** Sub-agent runs spawned by `parentRunId`, oldest first. */
+  listChildRuns(parentRunId: string): Promise<Run[]>;
+  /**
+   * Time-travel: creates a queued run under `agentId` with `input`, pre-loaded (in one transaction, so no worker
+   * can claim it half-built) with copies of the source run's steps below `fromSeq`, re-keyed to the new run. The
+   * executor then replays those from the journal and runs everything from `fromSeq` live. Rejects if the source is
+   * missing, `fromSeq` is beyond its recorded steps, or any step below `fromSeq` is not completed.
+   */
+  forkRun(input: { sourceRunId: string; fromSeq: number; agentId: string; input: unknown }): Promise<Run>;
+  listPolicies(): Promise<Array<{ id: string; rules: PolicyRule[] }>>;
   /** Runs of a thread in creation order. */
   listRunsByThread(threadId: string): Promise<Run[]>;
   /**
@@ -99,5 +120,14 @@ export interface Db {
   memoryGet(namespace: string, key: string): Promise<MemoryEntry | null>;
   memoryDelete(namespace: string, key: string): Promise<boolean>;
   memoryList(namespace: string): Promise<StoredMemory[]>;
-  close(): void;
+  /**
+   * Appends to the single global audit chain. Reads the current head hash and inserts in one atomic step,
+   * calling `hash(prevHash)` in between, so concurrent writers can never fork the chain.
+   */
+  appendAudit(draft: AuditDraft, hash: (prevHash: string | null) => string): Promise<AuditEvent>;
+  /** Events in chain (insertion) order. */
+  listAudit(opts?: { runId?: string; offset?: number; limit?: number }): Promise<AuditEvent[]>;
+  auditHead(): Promise<{ count: number; hash: string } | null>;
+  /** Releases the connection(s). Postgres drivers close asynchronously. */
+  close(): void | Promise<void>;
 }

@@ -103,3 +103,79 @@ describe("AktorisClient", () => {
     expect(await new AktorisClient({ baseUrl: `${s.url}/` }).agents.list()).toEqual([]);
   });
 });
+
+describe("audit", () => {
+  it("lists events and verifies the chain, including an anchored head", async () => {
+    const { client } = await setup([say("audited")]);
+    const run = await client.runs.run({ agent, input: "x" });
+    const events = await client.audit.list({ runId: run.id });
+    expect(events.map((e) => e.eventType)).toEqual(["run.started", "llm.call", "run.finished"]);
+    expect(await client.audit.head()).toMatchObject({ count: 3, head: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    const v = await client.audit.verify();
+    expect(v).toMatchObject({ ok: true, count: 3 });
+    if (v.ok) {
+      expect(await client.audit.verify({ expectedHead: v.head! })).toMatchObject({ ok: true });
+      expect(await client.audit.verify({ expectedHead: "f".repeat(64) })).toMatchObject({ ok: false });
+    }
+  });
+});
+
+describe("dashboard APIs", () => {
+  it("lists runs, reports stats, previews policy decisions, and forks a run", async () => {
+    const { client } = await setup([say("one"), say("two")]);
+    const first = await client.runs.run({ agent, input: "a" });
+    expect((await client.runs.list({ topLevel: true })).map((r) => r.id)).toEqual([first.id]);
+    expect(await client.runs.list({ status: ["failed"] })).toEqual([]);
+    expect(await client.runs.children(first.id)).toEqual([]);
+
+    const stats = await client.stats.get();
+    expect(stats.totals).toMatchObject({ runs: 1 });
+    expect(stats.byAgent[0]).toMatchObject({ agent: "helper", runs: 1 });
+
+    await client.policies.put("p", [{ id: "d", name: "d", action: "deny", match: { tool: "fs.*" } }]);
+    expect((await client.policies.list()).map((p) => p.id)).toEqual(["p"]);
+    expect((await client.policies.get("p")).rules).toHaveLength(1);
+    expect(await client.policies.test({ policyId: "p", call: { tool: "fs.write" } })).toMatchObject({ action: "deny", ruleId: "d" });
+    expect(await client.policies.test({ rules: [], call: { tool: "fs.write" } })).toMatchObject({ action: "allow" });
+
+    const { id } = await client.runs.fork(first.id, { fromSeq: 0, input: "b" });
+    const forked = await client.runs.wait(id, { timeoutMs: 3000 });
+    expect(forked).toMatchObject({ status: "completed", input: "b", output: { text: "two" } });
+    await expect(client.runs.fork(first.id, { fromSeq: 50 })).rejects.toMatchObject({ status: 409 });
+  });
+});
+
+describe("compatibility", () => {
+  it("reads runs from a server that predates agentSlug", async () => {
+    const run = { id: "r", agentId: "a", parentRunId: null, parentStepKey: null, threadId: null, status: "completed", input: "x", output: null, error: null, costUsd: 0, tokensIn: 0, tokensOut: 0, startedAt: null, endedAt: null };
+    const client = new AktorisClient({ baseUrl: "http://x", fetch: (async () => new Response(JSON.stringify([run]))) as typeof fetch });
+    expect((await client.runs.list())[0]).toMatchObject({ id: "r", agentSlug: null });
+  });
+});
+
+describe("stream cancellation", () => {
+  it("stops reading when the caller aborts", async () => {
+    const { client } = await setup([say("x")]);
+    const agentId = await client.runs.create({ agent, input: "go" });
+    await client.runs.wait(agentId.id);
+    const ctl = new AbortController();
+    const it = client.runs.stream(agentId.id, { signal: ctl.signal });
+    ctl.abort();
+    await expect(it.next()).rejects.toBeDefined();
+  });
+});
+
+describe("fetch binding", () => {
+  it("calls the global fetch as a plain function (browsers reject fetch called with another `this`)", async () => {
+    const original = globalThis.fetch;
+    globalThis.fetch = function (this: unknown) {
+      if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
+      return Promise.resolve(new Response("[]"));
+    } as typeof fetch;
+    try {
+      expect(await new AktorisClient({ baseUrl: "http://x" }).runs.list()).toEqual([]);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});

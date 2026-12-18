@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import { loadConfig, routerFromEnv, startServer } from "@aktoris/server";
 import { approvalsCommand, decideCommand } from "./approvals";
+import { auditVerifyCommand } from "./audit";
 import { registerCommand, runCommand } from "./run";
 
 const USAGE = `usage:
@@ -11,6 +12,7 @@ const USAGE = `usage:
   aktoris approvals [--all] [--server URL]
   aktoris approve <approvalId> [--by NAME] [--server URL]
   aktoris reject <approvalId> [--by NAME] [--server URL]
+  aktoris audit verify [--expect-head HASH] [--expect-count N] [--server URL]
   aktoris dev [--port N] [--db PATH] [--mcp-config FILE]
 `;
 
@@ -30,6 +32,8 @@ export async function main(argv: string[]): Promise<number> {
       port: { type: "string" },
       db: { type: "string" },
       by: { type: "string" },
+      "expect-head": { type: "string" },
+      "expect-count": { type: "string" },
       all: { type: "boolean", default: false },
       "mcp-config": { type: "string" },
     },
@@ -52,6 +56,14 @@ export async function main(argv: string[]): Promise<number> {
       return 1;
     }
     return registerCommand({ manifestPath: positionals[0], server: values.server as string, io });
+  }
+  if (cmd === "audit" && positionals[0] === "verify") {
+    return auditVerifyCommand({
+      server: values.server as string,
+      expectedHead: values["expect-head"],
+      expectedCount: values["expect-count"] === undefined ? undefined : Number(values["expect-count"]),
+      io,
+    });
   }
   if (cmd === "approvals") return approvalsCommand({ server: values.server as string, all: values.all, io });
   if (cmd === "approve" || cmd === "reject") {
