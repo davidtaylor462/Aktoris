@@ -1,0 +1,14 @@
+{
+  "name": "@aktoris/db",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "test": "vitest run --passWithNoTests",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": { "@aktoris/core": "workspace:*", "better-sqlite3": "^12.0.0", "drizzle-orm": "^0.44.0" },
+  "devDependencies": { "@types/better-sqlite3": "^7.6.0" }
+}
