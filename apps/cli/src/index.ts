@@ -1,10 +1,12 @@
 import { parseArgs } from "node:util";
 import { loadConfig, routerFromEnv, startServer } from "@aktoris/server";
 import { approvalsCommand, decideCommand } from "./approvals";
-import { runCommand } from "./run";
+import { registerCommand, runCommand } from "./run";
 
 const USAGE = `usage:
-  aktoris run <agent.yaml|agent.json> --input "<text>" [--server URL]
+  aktoris run <agent.yaml|agent.json> --input "<text>" [--thread ID] [--server URL]
+  aktoris run --agent <slug> --input "<text>" [--thread ID] [--server URL]
+  aktoris register <agent.yaml|agent.json> [--server URL]
   aktoris run --resume <runId> [--server URL]
   aktoris approvals [--all] [--server URL]
   aktoris approve <approvalId> [--by NAME] [--server URL]
@@ -23,6 +25,8 @@ export async function main(argv: string[]): Promise<number> {
       input: { type: "string", short: "i" },
       server: { type: "string", default: process.env.AKTORIS_SERVER ?? "http://127.0.0.1:4317" },
       resume: { type: "string" },
+      agent: { type: "string" },
+      thread: { type: "string" },
       port: { type: "string" },
       db: { type: "string" },
       by: { type: "string" },
@@ -34,11 +38,20 @@ export async function main(argv: string[]): Promise<number> {
   if (cmd === "run") {
     return runCommand({
       manifestPath: positionals[0],
+      agentSlug: values.agent,
+      threadId: values.thread,
       resumeId: values.resume,
       input: values.input,
       server: values.server as string,
       io,
     });
+  }
+  if (cmd === "register") {
+    if (!positionals[0]) {
+      io.err(USAGE);
+      return 1;
+    }
+    return registerCommand({ manifestPath: positionals[0], server: values.server as string, io });
   }
   if (cmd === "approvals") return approvalsCommand({ server: values.server as string, all: values.all, io });
   if (cmd === "approve" || cmd === "reject") {

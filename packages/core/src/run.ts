@@ -21,6 +21,8 @@ export const Run = z.object({
   id: z.string(),
   agentId: z.string(),
   parentRunId: z.string().nullable(),
+  /** Idempotency key of the parent step that spawned this run (null for top-level runs). */
+  parentStepKey: z.string().nullable(),
   threadId: z.string().nullable(),
   status: RunStatus,
   input: z.unknown(),

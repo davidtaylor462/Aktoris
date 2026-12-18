@@ -20,6 +20,7 @@
     "zod": "^3.23.0",
     "@aktoris/policy": "workspace:*",
     "@aktoris/mcp-proxy": "workspace:*",
-    "yaml": "^2.5.0"
+    "yaml": "^2.5.0",
+    "@aktoris/memory": "workspace:*"
   }
 }

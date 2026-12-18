@@ -9,12 +9,18 @@ export interface Config {
   port: number;
   mcpConfigPath?: string;
   approvalTtlMs?: number;
+  embeddingsUrl?: string;
+  embeddingsModel?: string;
 }
 
 /** Reads the MCP server list (JSON or YAML). `${secret:NAME}` placeholders stay unresolved until connect time. */
 export function loadMcpConfig(path: string): McpConfig {
   const text = readFileSync(path, "utf8");
-  return McpConfig.parse(extname(path) === ".json" ? JSON.parse(text) : parseYaml(text));
+  const config = McpConfig.parse(extname(path) === ".json" ? JSON.parse(text) : parseYaml(text));
+  if ("aktoris" in config.servers) {
+    throw new Error('MCP server name "aktoris" is reserved for built-in tools (handoff, fan-out, memory)');
+  }
+  return config;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -23,6 +29,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: Number(env.PORT ?? 4317),
     mcpConfigPath: env.AKTORIS_MCP_CONFIG,
     approvalTtlMs: env.AKTORIS_APPROVAL_TTL_MS ? Number(env.AKTORIS_APPROVAL_TTL_MS) : undefined,
+    embeddingsUrl: env.AKTORIS_EMBEDDINGS_URL,
+    embeddingsModel: env.AKTORIS_EMBEDDINGS_MODEL,
   };
 }
 

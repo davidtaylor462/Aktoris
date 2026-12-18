@@ -5,3 +5,7 @@ dist
 *.db-wal
 *.db-shm
 .superpowers
+__pycache__
+.pytest_cache
+*.egg-info
+.venv

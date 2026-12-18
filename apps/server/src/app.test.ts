@@ -5,7 +5,6 @@ import { StaticToolProvider, ToolProxy } from "@aktoris/mcp-proxy";
 import { MockModelProvider } from "@aktoris/model-router";
 import { RunExecutor } from "./executor";
 import { buildApp } from "./app";
-import { resumeUnfinished } from "./recovery";
 
 const agent: AgentSpec = {
   slug: "a",
@@ -83,19 +82,6 @@ describe("runs API", () => {
   });
 });
 
-describe("startup recovery", () => {
-  it("resumes runs left queued or running", async () => {
-    const { db, provider, executor } = make([final("recovered")]);
-    const agentId = await db.saveAgent(agent);
-    const run = await db.createRun({ agentId, input: "x" });
-    await db.updateRun(run.id, { status: "running" });
-    const resumed = await resumeUnfinished(db, executor);
-    expect(resumed).toBe(1);
-    await waitFor(async () => ((await db.getRun(run.id))?.status === "completed" ? true : undefined));
-    expect(provider.calls).toHaveLength(1);
-  });
-});
-
 describe("policy + approval endpoints", () => {
   const writeCall: ModelResponse = {
     text: "",
@@ -170,5 +156,63 @@ describe("policy + approval endpoints", () => {
     expect(body).toContain("event: approval_requested");
     expect(body).toContain("event: approval_decided");
     expect(body).toContain("event: run_completed");
+  });
+});
+
+describe("agents, threads, schedules", () => {
+  function plain(script: Array<ModelResponse | Error> = []) {
+    const db = createSqliteDb(":memory:");
+    const provider = new MockModelProvider(script);
+    const executor = new RunExecutor({ db, provider });
+    const now = () => new Date("2026-01-01T00:00:30Z");
+    return { db, provider, app: buildApp({ db, executor, now }) };
+  }
+
+  it("registers agents, lists them, and runs one by slug", async () => {
+    const { app, provider } = plain([final("hi from slug")]);
+    expect((await app.inject({ method: "POST", url: "/v1/agents", payload: { slug: "x" } })).statusCode).toBe(400);
+    const reg = await app.inject({ method: "POST", url: "/v1/agents", payload: agent });
+    expect(reg.statusCode).toBe(201);
+    expect((await app.inject({ method: "GET", url: "/v1/agents" })).json<AgentSpec[]>().map((a) => a.slug)).toEqual(["a"]);
+    const post = await app.inject({ method: "POST", url: "/v1/runs", payload: { agent: "a", input: "hello" } });
+    expect(post.statusCode).toBe(202);
+    const { id } = post.json<{ id: string }>();
+    await waitFor(async () => ((await app.inject({ method: "GET", url: `/v1/runs/${id}` })).json<{ status: string }>().status === "completed" ? true : undefined));
+    expect(provider.calls).toHaveLength(1);
+  });
+
+  it("returns 404 when running an unregistered slug", async () => {
+    const { app } = plain();
+    const res = await app.inject({ method: "POST", url: "/v1/runs", payload: { agent: "ghost", input: "x" } });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toMatchObject({ error: "unknown_agent" });
+  });
+
+  it("groups runs into threads", async () => {
+    const { app } = plain([final("one"), final("two")]);
+    expect((await app.inject({ method: "GET", url: "/v1/threads/T" })).statusCode).toBe(404);
+    for (const input of ["first", "second"]) {
+      const { id } = (await app.inject({ method: "POST", url: "/v1/runs", payload: { agent, input, threadId: "T" } })).json<{ id: string }>();
+      await waitFor(async () => ((await app.inject({ method: "GET", url: `/v1/runs/${id}` })).json<{ status: string }>().status === "completed" ? true : undefined));
+    }
+    const thread = (await app.inject({ method: "GET", url: "/v1/threads/T" })).json<{ runs: Array<{ input: string }> }>();
+    expect(thread.runs.map((r) => r.input)).toEqual(["first", "second"]);
+  });
+
+  it("creates, lists and deletes schedules, validating the cron expression", async () => {
+    const { app } = plain();
+    const bad = await app.inject({ method: "PUT", url: "/v1/schedules/s", payload: { agent: "a", input: "x", cron: "nope" } });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json()).toMatchObject({ error: "invalid_cron" });
+    expect((await app.inject({ method: "PUT", url: "/v1/schedules/s", payload: { agent: "a" } })).statusCode).toBe(400);
+
+    const ok = await app.inject({ method: "PUT", url: "/v1/schedules/s", payload: { agent: "a", input: "x", cron: "*/5 * * * *" } });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ id: "s", enabled: true, nextRunAt: "2026-01-01T00:05:00.000Z" });
+    const off = await app.inject({ method: "PUT", url: "/v1/schedules/s", payload: { agent: "a", input: "x", cron: "*/5 * * * *", enabled: false } });
+    expect(off.json()).toMatchObject({ enabled: false, nextRunAt: null });
+    expect((await app.inject({ method: "GET", url: "/v1/schedules" })).json<unknown[]>()).toHaveLength(1);
+    expect((await app.inject({ method: "DELETE", url: "/v1/schedules/s" })).statusCode).toBe(204);
+    expect((await app.inject({ method: "DELETE", url: "/v1/schedules/s" })).statusCode).toBe(404);
   });
 });

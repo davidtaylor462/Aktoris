@@ -1,10 +1,17 @@
-import type { AgentSpec, Approval, ApprovalStatus, PolicyRule, Run, RunStatus, RunStep, StepStatus, StepType } from "@aktoris/core";
+import type { AgentSpec, Approval, ApprovalStatus, MemoryEntry, PolicyRule, Run, Schedule, ScheduleSpec, RunStatus, RunStep, StepStatus, StepType } from "@aktoris/core";
 
 export interface CreateRunInput {
   agentId: string;
   input: unknown;
   parentRunId?: string;
   threadId?: string;
+  /** Idempotency key of the spawning step; (parentRunId, parentStepKey) is unique. */
+  parentStepKey?: string;
+  /**
+   * The parent executes this run itself (sub-agent). It is created running under a non-expiring lease so no
+   * worker can claim it concurrently; it becomes claimable only if it later pauses and is requeued.
+   */
+  inline?: boolean;
 }
 
 export type RunPatch = Partial<
@@ -27,6 +34,15 @@ export type StepPatch = Partial<{
   costUsd: number;
 }>;
 
+export interface StoredAgent {
+  id: string;
+  spec: AgentSpec;
+}
+
+export interface StoredMemory extends MemoryEntry {
+  embedding: number[] | null;
+}
+
 export interface CreateApprovalInput {
   runId: string;
   stepId: string;
@@ -37,7 +53,11 @@ export interface CreateApprovalInput {
 
 /** Storage contract. SQLite today; a PostgreSQL implementation can satisfy the same interface. */
 export interface Db {
+  /** Returns the existing id when an identical (slug, version, spec) is already stored. */
   saveAgent(spec: AgentSpec): Promise<string>;
+  /** Highest version for the slug (ties: most recently stored). */
+  findAgentBySlug(slug: string): Promise<StoredAgent | null>;
+  listAgents(): Promise<StoredAgent[]>;
   getAgent(id: string): Promise<AgentSpec | null>;
   createRun(input: CreateRunInput): Promise<Run>;
   getRun(id: string): Promise<Run | null>;
@@ -50,11 +70,34 @@ export interface Db {
   getStepByKey(runId: string, idempotencyKey: string): Promise<RunStep | null>;
   putPolicy(id: string, rules: PolicyRule[]): Promise<void>;
   getPolicy(id: string): Promise<PolicyRule[] | null>;
+  /** Inserts the approval and atomically sets the run to waiting_approval. */
   createApproval(input: CreateApprovalInput): Promise<Approval>;
   getApproval(id: string): Promise<Approval | null>;
   getApprovalByStep(stepId: string): Promise<Approval | null>;
   listApprovals(status?: ApprovalStatus): Promise<Approval[]>;
   /** Moves a pending approval to a final status. Rejects if it was already decided. */
   decideApproval(id: string, status: Exclude<ApprovalStatus, "pending">, decidedBy: string): Promise<Approval>;
+  findChildRun(parentRunId: string, parentStepKey: string): Promise<Run | null>;
+  /** Runs of a thread in creation order. */
+  listRunsByThread(threadId: string): Promise<Run[]>;
+  /**
+   * Atomically claims the oldest runnable run (queued, or running with an expired/missing lease), marks it
+   * running and leases it to `owner` until now + leaseMs.
+   */
+  claimNextRun(owner: string, leaseMs: number, now?: Date): Promise<Run | null>;
+  renewLease(runId: string, owner: string, leaseMs: number, now?: Date): Promise<boolean>;
+  /** waiting_approval -> queued. False if the run was not waiting. */
+  requeueRun(runId: string): Promise<boolean>;
+  putSchedule(id: string, spec: ScheduleSpec, nextRunAt: string | null): Promise<Schedule>;
+  getSchedule(id: string): Promise<Schedule | null>;
+  listSchedules(): Promise<Schedule[]>;
+  deleteSchedule(id: string): Promise<boolean>;
+  /** Compare-and-set on next_run_at: true for exactly one caller per tick. Disabled schedules never claim. */
+  claimSchedule(id: string, expectedNextRunAt: string, newNextRunAt: string | null, firedAt: string): Promise<boolean>;
+  setScheduleLastRun(id: string, runId: string): Promise<void>;
+  memoryPut(namespace: string, key: string, value: string, embedding: number[] | null, updatedAt: string): Promise<void>;
+  memoryGet(namespace: string, key: string): Promise<MemoryEntry | null>;
+  memoryDelete(namespace: string, key: string): Promise<boolean>;
+  memoryList(namespace: string): Promise<StoredMemory[]>;
   close(): void;
 }

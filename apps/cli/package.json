@@ -18,7 +18,8 @@
     "@aktoris/core": "workspace:*",
     "@aktoris/server": "workspace:*",
     "yaml": "^2.5.0",
-    "tsx": "^4.19.0"
+    "tsx": "^4.19.0",
+    "@aktoris/sdk": "workspace:*"
   },
   "devDependencies": {
     "@aktoris/model-router": "workspace:*",

@@ -38,6 +38,9 @@ importers:
       '@aktoris/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@aktoris/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk-ts
       '@aktoris/server':
         specifier: workspace:*
         version: link:../server
@@ -66,6 +69,9 @@ importers:
       '@aktoris/mcp-proxy':
         specifier: workspace:*
         version: link:../../packages/mcp-proxy
+      '@aktoris/memory':
+        specifier: workspace:*
+        version: link:../../packages/memory
       '@aktoris/model-router':
         specifier: workspace:*
         version: link:../../packages/model-router
@@ -116,6 +122,15 @@ importers:
         specifier: ^3.23.0
         version: 3.25.76
 
+  packages/memory:
+    dependencies:
+      '@aktoris/core':
+        specifier: workspace:*
+        version: link:../core
+      '@aktoris/db':
+        specifier: workspace:*
+        version: link:../db
+
   packages/model-router:
     dependencies:
       '@aktoris/core':
@@ -130,6 +145,22 @@ importers:
       '@aktoris/core':
         specifier: workspace:*
         version: link:../core
+
+  packages/sdk-ts:
+    dependencies:
+      '@aktoris/core':
+        specifier: workspace:*
+        version: link:../core
+      zod:
+        specifier: ^3.23.0
+        version: 3.25.76
+    devDependencies:
+      '@aktoris/model-router':
+        specifier: workspace:*
+        version: link:../model-router
+      '@aktoris/server':
+        specifier: workspace:*
+        version: link:../../apps/server
 
 packages:
 

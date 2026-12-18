@@ -14,7 +14,19 @@ import type {
 import { ModelResponse as ModelResponseSchema } from "@aktoris/core";
 import type { Db } from "@aktoris/db";
 import type { ModelProvider } from "@aktoris/model-router";
+import { namespaceFor, type MemoryService } from "@aktoris/memory";
 import { checkBudget, evaluatePolicy, globMatch, redactString, redactValue } from "@aktoris/policy";
+import {
+  FanoutArgs,
+  HandoffArgs,
+  MemoryDeleteArgs,
+  MemoryGetArgs,
+  MemorySearchArgs,
+  MemorySetArgs,
+  builtinToolDefs,
+  isBuiltin,
+  stepTypeFor,
+} from "./builtins";
 
 /** What the executor needs from the MCP proxy (`ToolProxy` satisfies this). */
 export interface ToolRunner {
@@ -31,6 +43,26 @@ export interface ExecutorOptions {
   maxTurns?: number;
   /** A pending approval older than this is expired and treated as rejected (fail-closed). */
   approvalTtlMs?: number;
+  memory?: MemoryService;
+  /** Maximum sub-agent nesting (top-level run is depth 0). Default 3. */
+  maxDepth?: number;
+  /** Maximum tasks in one `aktoris.fanout`. Default 8. */
+  maxFanout?: number;
+  /**
+   * Run queue hook. When set, resumable runs are requeued and `wake()` tells the worker; when absent the
+   * executor resumes them directly (embedded/test mode).
+   */
+  scheduler?: { wake(): void };
+}
+
+interface RunCtx {
+  run: Run;
+  spec: AgentSpec;
+}
+interface Usage {
+  tokensIn: number;
+  tokensOut: number;
+  costUsd: number;
 }
 
 type Listener = (e: RunEvent) => void;
@@ -43,6 +75,14 @@ interface ToolStepInput {
 interface ToolStepOutput {
   decision: PolicyDecision;
   result: ToolResult;
+  /** Spend of delegated child runs, rolled into the parent's budget. */
+  usage?: Usage;
+}
+interface ChildOutcome {
+  ok: boolean;
+  text: string;
+  paused?: string; // child run id, when it is waiting for approval
+  usage?: Usage;
 }
 
 const PAUSED = Symbol("paused");
@@ -71,9 +111,14 @@ export class RunExecutor {
   execute(runId: string): Promise<Run> {
     const existing = this.inflight.get(runId);
     if (existing) return existing.catch(() => undefined).then(() => this.execute(runId));
-    const p = this.doExecute(runId).finally(() => {
-      if (this.inflight.get(runId) === p) this.inflight.delete(runId);
-    });
+    const p = this.doExecute(runId)
+      .then(async (run) => {
+        await this.notifyParent(run);
+        return run;
+      })
+      .finally(() => {
+        if (this.inflight.get(runId) === p) this.inflight.delete(runId);
+      });
     this.inflight.set(runId, p);
     return p;
   }
@@ -82,8 +127,22 @@ export class RunExecutor {
   async resolveApproval(approvalId: string, decision: "approved" | "rejected", decidedBy: string): Promise<Approval> {
     const approval = await this.opts.db.decideApproval(approvalId, decision, decidedBy);
     this.emit(approval.runId, { type: "approval_decided", runId: approval.runId, approval });
-    this.execute(approval.runId).catch(() => {});
+    await this.requeue(approval.runId);
     return approval;
+  }
+
+  /** waiting_approval -> queued, then wake the worker (or resume directly when no worker is attached). */
+  private async requeue(runId: string): Promise<void> {
+    if (!(await this.opts.db.requeueRun(runId))) return;
+    if (this.opts.scheduler) this.opts.scheduler.wake();
+    else this.execute(runId).catch(() => {});
+  }
+
+  /** A finished child unblocks a parent that paused waiting for it. */
+  private async notifyParent(run: Run): Promise<void> {
+    if (!run.parentRunId || !TERMINAL.has(run.status)) return;
+    const parent = await this.opts.db.getRun(run.parentRunId);
+    if (parent?.status === "waiting_approval") await this.requeue(parent.id);
   }
 
   private emit(runId: string, event: RunEvent): void {
@@ -108,7 +167,8 @@ export class RunExecutor {
       if (!rules) return this.finish(runId, "failed", `policy not found: ${spec.policyId}`);
     }
 
-    const allToolDefs = this.opts.tools ? await this.opts.tools.listTools().catch(() => []) : [];
+    const proxyDefs = this.opts.tools ? await this.opts.tools.listTools().catch(() => []) : [];
+    const allToolDefs = [...proxyDefs, ...builtinToolDefs(this.opts.memory !== undefined)];
     const visible = allToolDefs.filter((t) => spec.allowedTools.some((g) => globMatch(g, t.name)));
     const riskOf = new Map(allToolDefs.map((t) => [t.name, t.riskTier]));
 
@@ -117,8 +177,17 @@ export class RunExecutor {
     const steps = new Map((await db.listSteps(runId)).map((s) => [s.seq, s]));
     const history: ChatMessage[] = [
       { role: "system", content: spec.systemPrompt },
-      { role: "user", content: typeof run.input === "string" ? run.input : JSON.stringify(run.input) },
     ];
+    if (run.threadId) {
+      for (const prior of await db.listRunsByThread(run.threadId)) {
+        if (prior.id === runId) break;
+        if (prior.status !== "completed") continue;
+        history.push({ role: "user", content: asText(prior.input) });
+        history.push({ role: "assistant", content: (prior.output as { text?: string } | null)?.text ?? "" });
+      }
+    }
+    history.push({ role: "user", content: asText(run.input) });
+    const ctx: RunCtx = { run, spec };
 
     let seq = 0;
     for (let turn = 0; ; turn++) {
@@ -176,11 +245,10 @@ export class RunExecutor {
       // ---- tool steps ----
       for (const call of response.toolCalls) {
         const out = await this.toolStep({
-          runId,
+          ctx,
           seq,
           call,
           existing: steps.get(seq),
-          allowedTools: spec.allowedTools,
           rules: rules ?? [],
           riskTier: riskOf.get(call.name) ?? "medium",
         });
@@ -193,16 +261,16 @@ export class RunExecutor {
 
   /** Gates, (maybe) holds, executes and journals one tool call. */
   private async toolStep(a: {
-    runId: string;
+    ctx: RunCtx;
     seq: number;
     call: ToolCall;
     existing: RunStep | undefined;
-    allowedTools: string[];
     rules: NonNullable<Awaited<ReturnType<Db["getPolicy"]>>>;
     riskTier: ToolDef["riskTier"];
   }): Promise<ToolResult | typeof PAUSED> {
     const { db } = this.opts;
-    const key = `${a.runId}:${a.seq}:tool_call`;
+    const runId = a.ctx.run.id;
+    const key = `${runId}:${a.seq}:tool_call`;
     let step = a.existing;
     if (step?.status === "completed") return (step.output as ToolStepOutput).result;
 
@@ -210,11 +278,11 @@ export class RunExecutor {
     if (step) {
       input = step.input as ToolStepInput; // resumed: never re-evaluate, the recorded decision stands
     } else {
-      const totals = await this.totals(a.runId);
+      const totals = await this.totals(runId);
       const decision = evaluatePolicy(a.rules, {
         tool: a.call.name,
         args: a.call.args,
-        allowedTools: a.allowedTools,
+        allowedTools: a.ctx.spec.allowedTools,
         cumulativeUsd: totals.costUsd,
         riskTier: a.riskTier,
       });
@@ -224,18 +292,22 @@ export class RunExecutor {
         decision,
       };
       step = await db.appendStep({
-        runId: a.runId,
+        runId,
         seq: a.seq,
-        type: "tool_call",
+        type: stepTypeFor(a.call.name),
         idempotencyKey: key,
         input,
         status: decision.action === "hold" ? "pending" : "running",
       });
     }
     const { decision } = input;
-    const finish = async (result: ToolResult): Promise<ToolResult> => {
-      const done = await db.updateStep(step.id, { status: "completed", output: { decision, result } satisfies ToolStepOutput });
-      this.emit(a.runId, { type: "step_completed", runId: a.runId, step: done });
+    const finish = async (result: ToolResult, usage?: Usage): Promise<ToolResult> => {
+      const done = await db.updateStep(step.id, {
+        status: "completed",
+        output: { decision, result, ...(usage ? { usage } : {}) } satisfies ToolStepOutput,
+        ...(usage ? { costUsd: usage.costUsd } : {}),
+      });
+      this.emit(runId, { type: "step_completed", runId, step: done });
       return result;
     };
 
@@ -245,47 +317,174 @@ export class RunExecutor {
 
     if (decision.action === "hold") {
       let approval = await db.getApprovalByStep(step.id);
-      if (!approval) {
-        approval = await db.createApproval({
-          runId: a.runId,
-          stepId: step.id,
-          toolName: input.name,
-          args: input.args,
-          reason: decision.reason,
-        });
-        await db.updateRun(a.runId, { status: "waiting_approval" });
-        this.emit(a.runId, { type: "approval_requested", runId: a.runId, approval });
-      }
+      const isNew = approval === null;
+      // createApproval also marks the run waiting_approval, atomically.
+      approval ??= await db.createApproval({
+        runId,
+        stepId: step.id,
+        toolName: input.name,
+        args: input.args,
+        reason: decision.reason,
+      });
+      if (isNew) this.emit(runId, { type: "approval_requested", runId, approval });
+      
       if (approval.status === "pending" && this.opts.approvalTtlMs !== undefined) {
         if (Date.now() - Date.parse(approval.createdAt) > this.opts.approvalTtlMs) {
           approval = await db.decideApproval(approval.id, "expired", "system");
-          this.emit(a.runId, { type: "approval_decided", runId: a.runId, approval });
+          this.emit(runId, { type: "approval_decided", runId, approval });
         }
       }
       if (approval.status === "pending") {
-        await db.updateRun(a.runId, { status: "waiting_approval" });
+        await db.updateRun(runId, { status: "waiting_approval" });
+        // The decision may have landed before the line above; if so, hand the run back to the queue.
+        const fresh = await db.getApproval(approval.id);
+        if (fresh?.status !== "pending") await this.requeue(runId);
         return PAUSED;
       }
       if (approval.status !== "approved") {
         const why = approval.status === "expired" ? "approval expired" : "rejected by approver";
         return finish({ text: `Error: tool call not executed: ${why}`, isError: true });
       }
-      await db.updateRun(a.runId, { status: "running" });
     }
 
     // allow / redact / approved hold: execute at the proxy boundary.
     let result: ToolResult;
-    if (!this.opts.tools) {
-      result = { text: "Error: no tools are configured on this server", isError: true };
-    } else {
-      try {
+    let usage: Usage | undefined;
+    try {
+      if (isBuiltin(input.name)) {
+        const out = await this.runBuiltin(a.ctx, input.name, input.args, key);
+        if (out === PAUSED) return PAUSED;
+        ({ result, usage } = out);
+      } else if (!this.opts.tools) {
+        result = { text: "Error: no tools are configured on this server", isError: true };
+      } else {
         result = await this.opts.tools.call(input.name, input.args, { idempotencyKey: key });
-      } catch (err) {
-        result = { text: `Error: ${err instanceof Error ? err.message : String(err)}`, isError: true };
       }
+    } catch (err) {
+      result = { text: `Error: ${err instanceof Error ? err.message : String(err)}`, isError: true };
     }
     if (decision.action === "redact") result = { ...result, text: redactString(result.text) };
-    return finish(result);
+    return finish(result, usage);
+  }
+
+  // ---------------------------------------------------------------- built-in tools
+
+  private async runBuiltin(
+    ctx: RunCtx,
+    name: string,
+    args: Record<string, unknown>,
+    key: string,
+  ): Promise<{ result: ToolResult; usage?: Usage } | typeof PAUSED> {
+    switch (name) {
+      case "aktoris.handoff": {
+        const task = HandoffArgs.parse(args);
+        const out = await this.delegate(ctx, [task], key);
+        if (out === PAUSED) return PAUSED;
+        const r = out.outcomes[0] as ChildOutcome;
+        return { result: { text: r.ok ? r.text : `Error: ${r.text}`, isError: !r.ok }, usage: out.usage };
+      }
+      case "aktoris.fanout": {
+        const { tasks } = FanoutArgs.parse(args);
+        const max = this.opts.maxFanout ?? 8;
+        if (tasks.length > max) return { result: { text: `Error: fan-out is limited to at most ${max} tasks`, isError: true } };
+        const out = await this.delegate(ctx, tasks, key);
+        if (out === PAUSED) return PAUSED;
+        const payload = out.outcomes.map((o, i) => ({ agent: (tasks[i] as { agent: string }).agent, ok: o.ok, text: o.text }));
+        return { result: { text: JSON.stringify(payload), isError: false }, usage: out.usage };
+      }
+      default:
+        return { result: await this.runMemoryTool(ctx, name, args) };
+    }
+  }
+
+  private async runMemoryTool(ctx: RunCtx, name: string, args: Record<string, unknown>): Promise<ToolResult> {
+    const memory = this.opts.memory;
+    if (!memory) return { text: "Error: memory is not configured on this server", isError: true };
+    const ns = (scope: "agent" | "thread" | "run") =>
+      namespaceFor(scope, { agentSlug: ctx.spec.slug, runId: ctx.run.id, threadId: ctx.run.threadId });
+    switch (name) {
+      case "aktoris.memory_set": {
+        const a = MemorySetArgs.parse(args);
+        await memory.set(ns(a.scope), a.key, a.value);
+        return { text: `stored "${a.key}"`, isError: false };
+      }
+      case "aktoris.memory_get": {
+        const a = MemoryGetArgs.parse(args);
+        const entry = await memory.get(ns(a.scope), a.key);
+        return { text: entry ? entry.value : `no entry for "${a.key}"`, isError: false };
+      }
+      case "aktoris.memory_delete": {
+        const a = MemoryDeleteArgs.parse(args);
+        const gone = await memory.delete(ns(a.scope), a.key);
+        return { text: gone ? `deleted "${a.key}"` : `no entry for "${a.key}"`, isError: false };
+      }
+      case "aktoris.memory_search": {
+        const a = MemorySearchArgs.parse(args);
+        return { text: JSON.stringify(await memory.search(ns(a.scope), a.query, a.limit)), isError: false };
+      }
+      default:
+        return { text: `Error: unknown built-in tool: ${name}`, isError: true };
+    }
+  }
+
+  /** Runs sub-agents as child runs (in parallel). Child runs are found by key on resume, never duplicated. */
+  private async delegate(
+    ctx: RunCtx,
+    tasks: Array<{ agent: string; input: string }>,
+    key: string,
+  ): Promise<{ outcomes: ChildOutcome[]; usage: Usage } | typeof PAUSED> {
+    const maxDepth = this.opts.maxDepth ?? 3;
+    if ((await this.depthOf(ctx.run)) + 1 > maxDepth) {
+      const text = `maximum handoff depth (${maxDepth}) reached`;
+      return { outcomes: tasks.map(() => ({ ok: false, text })), usage: { tokensIn: 0, tokensOut: 0, costUsd: 0 } };
+    }
+    const outcomes = await Promise.all(tasks.map((t, i) => this.runChild(ctx, `${key}:${i}`, t)));
+    const paused = outcomes.flatMap((o) => (o.paused ? [o.paused] : []));
+    if (paused.length > 0) {
+      const { db } = this.opts;
+      await db.updateRun(ctx.run.id, { status: "waiting_approval" });
+      // If every paused child was unblocked while we were pausing, nobody will requeue us: do it ourselves.
+      const states = await Promise.all(paused.map((id) => db.getRun(id)));
+      if (!states.some((r) => r?.status === "waiting_approval")) await this.requeue(ctx.run.id);
+      return PAUSED;
+    }
+    const usage = outcomes.reduce<Usage>(
+      (u, o) => ({
+        tokensIn: u.tokensIn + (o.usage?.tokensIn ?? 0),
+        tokensOut: u.tokensOut + (o.usage?.tokensOut ?? 0),
+        costUsd: u.costUsd + (o.usage?.costUsd ?? 0),
+      }),
+      { tokensIn: 0, tokensOut: 0, costUsd: 0 },
+    );
+    return { outcomes, usage };
+  }
+
+  private async runChild(ctx: RunCtx, childKey: string, task: { agent: string; input: string }): Promise<ChildOutcome> {
+    const { db } = this.opts;
+    if (ctx.spec.handoffs && !ctx.spec.handoffs.includes(task.agent)) {
+      return { ok: false, text: `agent "${task.agent}" is not in this agent's handoffs allowlist` };
+    }
+    let child = await db.findChildRun(ctx.run.id, childKey);
+    if (!child) {
+      const target = await db.findAgentBySlug(task.agent);
+      if (!target) return { ok: false, text: `unknown agent: ${task.agent}` };
+      child = await db.createRun({ agentId: target.id, input: task.input, parentRunId: ctx.run.id, parentStepKey: childKey, inline: true });
+    }
+    const final = await this.execute(child.id);
+    if (final.status === "waiting_approval") return { ok: false, text: "", paused: final.id };
+    const usage = { tokensIn: final.tokensIn, tokensOut: final.tokensOut, costUsd: final.costUsd };
+    if (final.status === "completed") return { ok: true, text: (final.output as { text?: string } | null)?.text ?? "", usage };
+    return { ok: false, text: `sub-agent ${task.agent} ${final.status}: ${final.error ?? "no error recorded"}`, usage };
+  }
+
+  private async depthOf(run: Run): Promise<number> {
+    let depth = 0;
+    let current: Run | null = run;
+    while (current?.parentRunId) {
+      depth++;
+      current = await this.opts.db.getRun(current.parentRunId);
+    }
+    return depth;
   }
 
   private async totals(runId: string) {
@@ -293,11 +492,20 @@ export class RunExecutor {
     let tokensOut = 0;
     let costUsd = 0;
     for (const s of await this.opts.db.listSteps(runId)) {
-      if (s.type !== "llm_call" || s.status !== "completed") continue;
-      const r = ModelResponseSchema.parse(s.output);
-      tokensIn += r.usage.tokensIn;
-      tokensOut += r.usage.tokensOut;
-      costUsd += r.costUsd;
+      if (s.status !== "completed") continue;
+      if (s.type === "llm_call") {
+        const r = ModelResponseSchema.parse(s.output);
+        tokensIn += r.usage.tokensIn;
+        tokensOut += r.usage.tokensOut;
+        costUsd += r.costUsd;
+      } else if (s.type === "handoff") {
+        const u = (s.output as ToolStepOutput).usage;
+        if (u) {
+          tokensIn += u.tokensIn;
+          tokensOut += u.tokensOut;
+          costUsd += u.costUsd;
+        }
+      }
     }
     return { tokensIn, tokensOut, costUsd };
   }
@@ -318,4 +526,8 @@ export class RunExecutor {
     this.emit(runId, status === "completed" ? { type: "run_completed", runId, run } : { type: "run_failed", runId, run });
     return run;
   }
+}
+
+function asText(v: unknown): string {
+  return typeof v === "string" ? v : JSON.stringify(v);
 }

@@ -18,5 +18,7 @@ export const AgentSpec = z.object({
     })
     .optional(),
   policyId: z.string().optional(),
+  /** If set, `aktoris.handoff`/`aktoris.fanout` may only target these agent slugs. */
+  handoffs: z.array(z.string()).optional(),
 });
 export type AgentSpec = z.infer<typeof AgentSpec>;

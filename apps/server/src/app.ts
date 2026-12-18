@@ -1,10 +1,15 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
-import { AgentSpec, ApprovalStatus, PolicyRule, type Run, type RunEvent } from "@aktoris/core";
+import { AgentSpec, ApprovalStatus, PolicyRule, ScheduleSpec, nextCronTime, type Run, type RunEvent } from "@aktoris/core";
 import type { Db } from "@aktoris/db";
 import type { RunExecutor } from "./executor";
 
-const CreateRunBody = z.object({ agent: AgentSpec, input: z.string() });
+const CreateRunBody = z.object({
+  /** Inline spec, or the slug of a registered agent. */
+  agent: z.union([AgentSpec, z.string().min(1)]),
+  input: z.string(),
+  threadId: z.string().min(1).optional(),
+});
 const PutPolicyBody = z.object({ rules: z.array(PolicyRule) });
 const DecideBody = z.object({ decidedBy: z.string().min(1).default("api") }).default({});
 const TERMINAL = new Set(["completed", "failed", "cancelled", "budget_exceeded"]);
@@ -12,19 +17,67 @@ const TERMINAL = new Set(["completed", "failed", "cancelled", "budget_exceeded"]
 export interface AppDeps {
   db: Db;
   executor: RunExecutor;
+  /** Run queue. When absent (embedded/tests) runs are executed directly in-process. */
+  queue?: { wake(): void };
+  now?: () => Date;
 }
 
-export function buildApp({ db, executor }: AppDeps): FastifyInstance {
+export function buildApp({ db, executor, queue, now = () => new Date() }: AppDeps): FastifyInstance {
   const app = Fastify();
+  const enqueue = (runId: string) => {
+    if (queue) queue.wake();
+    else executor.execute(runId).catch((err) => app.log.error({ err, runId }, "run execution crashed"));
+  };
 
   app.post("/v1/runs", async (req, reply) => {
     const parsed = CreateRunBody.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: "invalid_body", issues: parsed.error.issues });
-    const agentId = await db.saveAgent(parsed.data.agent);
-    const run = await db.createRun({ agentId, input: parsed.data.input });
-    executor.execute(run.id).catch((err) => app.log.error({ err, runId: run.id }, "run execution crashed"));
+    let agentId: string;
+    if (typeof parsed.data.agent === "string") {
+      const found = await db.findAgentBySlug(parsed.data.agent);
+      if (!found) return reply.code(404).send({ error: "unknown_agent", agent: parsed.data.agent });
+      agentId = found.id;
+    } else {
+      agentId = await db.saveAgent(parsed.data.agent);
+    }
+    const run = await db.createRun({ agentId, input: parsed.data.input, threadId: parsed.data.threadId });
+    enqueue(run.id);
     return reply.code(202).send({ id: run.id });
   });
+
+  app.post("/v1/agents", async (req, reply) => {
+    const parsed = AgentSpec.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_body", issues: parsed.error.issues });
+    const id = await db.saveAgent(parsed.data);
+    return reply.code(201).send({ id, slug: parsed.data.slug, version: parsed.data.version });
+  });
+
+  app.get("/v1/agents", async () => (await db.listAgents()).map((a) => a.spec));
+
+  app.get<{ Params: { id: string } }>("/v1/threads/:id", async (req, reply) => {
+    const runs = await db.listRunsByThread(req.params.id);
+    if (runs.length === 0) return reply.code(404).send({ error: "not_found" });
+    return { id: req.params.id, runs };
+  });
+
+  app.put<{ Params: { id: string } }>("/v1/schedules/:id", async (req, reply) => {
+    const parsed = ScheduleSpec.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_body", issues: parsed.error.issues });
+    let next: string | null = null;
+    try {
+      const n = nextCronTime(parsed.data.cron, now()).toISOString(); // also validates the expression
+      next = parsed.data.enabled ? n : null;
+    } catch (err) {
+      return reply.code(400).send({ error: "invalid_cron", message: err instanceof Error ? err.message : String(err) });
+    }
+    return db.putSchedule(req.params.id, parsed.data, next);
+  });
+
+  app.get("/v1/schedules", async () => db.listSchedules());
+
+  app.delete<{ Params: { id: string } }>("/v1/schedules/:id", async (req, reply) =>
+    (await db.deleteSchedule(req.params.id)) ? reply.code(204).send() : reply.code(404).send({ error: "not_found" }),
+  );
 
   app.put<{ Params: { id: string } }>("/v1/policies/:id", async (req, reply) => {
     const parsed = PutPolicyBody.safeParse(req.body);
